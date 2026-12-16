@@ -15,3 +15,8 @@ Asked / what the API could do / workaround. Copy an entry to the vault's `30 Gap
 5. **`GetAllElements` in a section window returns only what that section shows.** Open the floor plan first.
 6. **The model has no wall or floor behind the MSQM set**, so the reference's wall and floor build-up is not drawn.
 7. **Model View Options cannot be created** (vault `gap-mvo-combination-cannot-create-edit`). Use the project's own.
+8. **Radial dimensions: only arcs, circles and curved walls, and only on the floor plan, a worksheet or a detail**
+   (description of `CreateRadialDimensions`, Tapir 2.2.0; not tried live). Asked: dimension the rounded corner of a slab or
+   shell, also in a section or elevation. The window previews them all. Open for step 3: what to do for the others.
+9. **Level Dimension is refused in sections and elevations.** Workaround: a Dimension with the appearance `Elevation`.
+10. **Dimension favorites do not bring their text size, pen and frame.** Those are sent separately.

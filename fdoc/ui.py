@@ -23,7 +23,7 @@ CUT = {"#D9E8EC": "#A9CBD4", "#E9E9E9": "#CFCFCF", "#A8A8A8": "#848484", "#F2EEE
 SCALES = ("1:2", "1:5", "1:10", "1:20", "1:25", "1:50")
 TEXTS = read.SAMPLES.parent / "labels"
 SETTINGS = read.SAMPLES.parent / "settings.json"                        # last choices; used again when the project has them
-WANT = {"dimension": ("Dimension",), "level": ("Elevation Dimension", "Dimension"), "label": ("Label - Text", "Label"),
+WANT = {"dimension": ("Dimension",), "radial": ("Rad. Dimension",), "level": ("Elevation Dimension", "Dimension"), "label": ("Label - Text", "Label"),
         "units": ("Plain Millimeter",), "dim_layer": ("Dimensioning - Detail",), "label_layer": ("Annotation - Label",),
         "layer_combination": ("FDOC - Furniture",), "graphic_override": ("FDOC - Furniture Detail",),
         "mvo": ("05 Sections and Elevations",), "pen_set": ("05 Detailing",)}
@@ -38,6 +38,7 @@ class App:
     def __init__(self, root: tk.Tk, port: int | None = None):
         self.root, self.port = root, port
         self.model, self.parts, self.styles, self.views, self.rows = None, [], {}, [], []
+        self.around, self.live, self.back = None, None, {}    # what stands nearby: None = not read yet
         self.shown, self.drawn, self.tab, self.source, self.combos = {}, {}, "Top", "", []
         self.projects, self.inbox, self.drag, self.job = [], queue.Queue(), None, None
         self.zoom, self.pan, self.grab = 1.0, (0.0, 0.0), None
@@ -108,7 +109,8 @@ class App:
         return self.widths[text] * self.text_mm()
 
     def _vars(self):
-        self.v = {k: tk.StringVar() for k in (*WANT, "scale", "text", "pen")}
+        self.v = {k: tk.StringVar() for k in (*WANT, "scale", "text", "pen", "around")}
+        self.v["around"].set("0")
         self.v["scale"].set("1:10")
         self.v["text"].set("2.0")
         self.v["pen"].set("1")
@@ -203,6 +205,7 @@ class App:
         p = self.pages["Views and style"]
         st = self.card(p, "Style", side="bottom")
         self.combo(st, "Dimension", "dimension")
+        self.combo(st, "Radius", "radial")
         self.combo(st, "Level", "level")
         self.combo(st, "Label", "label")
         r = tk.Frame(st, bg=C["card"])
@@ -221,6 +224,8 @@ class App:
         self.button(add, "+ Elevation", lambda: self.start_sketch("elevation"), small=True).pack(side="left")
         self.button(add, "+ Section", lambda: self.start_sketch("section"), small=True).pack(side="left", padx=6)
         self.button(add, "Turn front", self.turn_front, small=True).pack(side="right")
+        self.check(vw, "Show surroundings behind the furniture", self.v["around"], self._around_changed).pack(
+            side="bottom", anchor="w", pady=(8, 0))
         self.view_list = self.scroller(vw)
         lt = self.card(self.pages["Label texts"], "Label texts", expand=True)
         tk.Label(lt, text="Materials come from the model. Type what a part is for and it is written inside that part, or beside it "
@@ -326,8 +331,33 @@ class App:
 
         def work():
             ac = Tapir(port=port, timeout=120)
-            return read.selection(ac), read.styles(ac)
-        self._bg(work, lambda r: self.load(*r, f"Project {name}"))
+            p = read.selection(ac)
+            return p, read.styles(ac), read.around(ac, p) if want else None
+        want = self.v["around"].get() == "1"
+
+        def done(r):
+            self.load(*r, f"Project {name}")
+            self.live = port
+        self._bg(work, done)
+
+    def _around_changed(self):
+        """Elements nearby are only read from Archicad when they are asked for: a large project takes a while."""
+        if self.v["around"].get() == "1" and self.around is None and self.live and self.model:
+            port, mine = self.live, self.parts
+            self.status.configure(text="Reading what stands around it...", fg=C["muted"])
+
+            def done(found):
+                if self.parts is mine:
+                    self.around, self.back = found, {}
+                    self.model = Model(mine, self.model.turn, found)
+                    self._size_line()
+                    self.refresh()
+            self._bg(lambda: read.around(Tapir(port=port, timeout=120), mine), done)
+        self.refresh()
+
+    def _size_line(self):
+        w, d, h = self.model.size
+        self.status.configure(fg=C["muted"], text=f"{self.source}    {len(self.parts)} elements    {w:.0f} x {d:.0f} x {h:.0f} mm")
 
     def _sample_menu(self):
         m = tk.Menu(self.root, tearoff=0, font=self.f["b"], bg=C["card"], fg=C["text"], activebackground=C["accent_soft"],
@@ -336,9 +366,9 @@ class App:
             m.add_command(label=n, command=lambda n=n: self.load(*read.load_sample(n), f"Sample {n}"))
         m.tk_popup(self.sample_btn.winfo_rootx(), self.sample_btn.winfo_rooty() + self.sample_btn.winfo_height())
 
-    def load(self, parts, styles, source, turn=None):
-        self.parts, self.styles, self.source = parts, styles, source
-        self.model = Model(parts, turn)
+    def load(self, parts, styles, around, source, turn=None):
+        self.parts, self.styles, self.source, self.around, self.live, self.back = parts, styles, source, around, None, {}
+        self.model = Model(parts, turn, around)
         self.loading = True                                   # filling the lists is not a choice of the user
         for key, b in self.combos:
             names = styles.get(b.source, [])
@@ -351,12 +381,12 @@ class App:
         x, y = self.model.suggest_cut(0), self.model.suggest_cut(1)
         self.views += [View.by_line("Section A", "section", (-m, y), (w + m, y), 1),
                        View.by_line("Section B", "section", (x, -m), (x, d + m), -1)]
+        self.views.append(View("Plan", "plan"))
         self.picked = self.sketch = None
         self.shown, self.tab = {}, "Top"
         self._label_rows()
         self.v["scale"].set(f"1:{arrange.best_scale(self.model.size)}")
-        w, d, h = self.model.size
-        self.status.configure(fg=C["muted"], text=f"{source}    {len(parts)} elements    {w:.0f} x {d:.0f} x {h:.0f} mm")
+        self._size_line()
         self._view_rows()
         self.refresh()
 
@@ -421,13 +451,12 @@ class App:
         """Another side becomes the front. Lines stay where they are on the furniture, with their own settings."""
         if not self.model:
             return
-        old, self.model = self.model, Model(self.parts, self.model.turn + 1)
+        old, self.model = self.model, Model(self.parts, self.model.turn + 1, self.around)
         for v in self.views:
             if v.line:
                 v.set_line(*(self.model.local(old.world(p)) for p in v.line))
-        self.shown = {}
-        w, d, h = self.model.size
-        self.status.configure(fg=C["muted"], text=f"{self.source}    {len(self.parts)} elements    {w:.0f} x {d:.0f} x {h:.0f} mm")
+        self.shown, self.back = {}, {}
+        self._size_line()
         self._view_rows()
         self.refresh()
 
@@ -489,7 +518,7 @@ class App:
         scale = int(self.v["scale"].get().split(":")[1])
         labels = [{"text": r["text"].get().strip(), "parts": r["parts"], "inside": r["inside"]} for r in self.rows if r["on"].get()]
         self.drawn, already = {}, set()
-        for v in sorted(self.views, key=lambda v: v.kind != "section"):
+        for v in sorted(self.views, key=lambda v: ("section", "elevation", "plan").index(v.kind)):
             if not v.on:
                 continue
             try:
@@ -497,6 +526,11 @@ class App:
             except ValueError:
                 continue
             self.shown[v.key] = g
+            if self.v["around"].get() == "1" and self.around and v.kind != "plan" and v.key not in self.back:
+                try:
+                    self.back[v.key] = Shown(self.model, v, behind=g)
+                except ValueError:
+                    self.back[v.key] = None                   # nothing stands behind it in this view
             self.drawn[v.name] = (g, arrange.arrange(g, scale, labels, {"text_mm": self.text_mm()}, self.wide, already))
         for v in self.views:
             if v.line:
@@ -505,6 +539,8 @@ class App:
         out = sum(len(d.left_out) for _, d in self.drawn.values())
         self.result.configure(fg=C["bad"] if bad else C["ok"], text=f"{bad} overlaps in {len(self.drawn)} views" +
                               (f"    {out} notes" if out else ""))
+        if self.v["around"].get() == "1" and self.around is not None and not any(self.back.get(g.view.key) for g, _ in self.drawn.values()):
+            self.result.configure(text=self.result.cget("text") + "    nothing stands around this piece")
         self.more.pack(side="left", padx=10)
         self._tab_row()
         self.paint()
@@ -581,12 +617,22 @@ class App:
 
         def pt(x, y):
             return ox + x * z, oy - y * z
-        self._body(g, lambda u, v: pt((u - g.u0) / d.scale, (v - g.v0) / d.scale), max(2, round(.3 * z)))
+        at = lambda u, v: pt((u - g.u0) / d.scale, (v - g.v0) / d.scale)                                # noqa: E731
+        back = self.back.get(g.view.key) if self.v["around"].get() == "1" else None
+        if back:                                              # background: pale, and always behind the furniture
+            for _, lp, cut in back.fills:
+                self.cv.create_polygon([x for p in lp for x in at(*p)], fill="#E6E6E3" if cut else "#F5F5F3", outline="")
+            for a, b in back.lines + back.cut_lines:
+                self.cv.create_line(*at(*a), *at(*b), fill="#C4C4BF", width=1)
+        self._body(g, at, max(2, round(.3 * z)))
         ink = C["text"]
         for q in d.lines:
             self.cv.create_line(*pt(*q.a), *pt(*q.b), fill=C["bad"] if q.bad else ink, width=2 if q.bad else 1)
         for x, y in d.ticks:
             self.cv.create_line(*pt(x - .75, y - .75), *pt(x + .75, y + .75), fill=ink, width=max(1, round(.25 * z)))
+        for (x, y), (dx, dy) in d.arrows:                     # the point touches the arc
+            self.cv.create_polygon(*pt(x, y), *pt(x + 1.8 * dx - .4 * dy, y + 1.8 * dy + .4 * dx),
+                                   *pt(x + 1.8 * dx + .4 * dy, y + 1.8 * dy - .4 * dx), fill=ink)
         for x, y in d.dots:
             self.cv.create_oval(*pt(x - .5, y + .5), *pt(x + .5, y - .5), fill=ink, outline="")
         for x, y in d.levels:
@@ -595,6 +641,9 @@ class App:
         size = -max(1, round(th / .716 * z))
         for t in d.texts:
             col, rows = C["bad"] if t.bad else ink, t.text.split("\n")
+            if back and (t.kind != "label" or t.x > d.size[0]):
+                b = t.box
+                self.cv.create_rectangle(*pt(b[0] - .3, b[3] + .3), *pt(b[2] + .3, b[1] - .3), fill=C["paper"], outline="")
             for k, row in enumerate(rows):
                 y = t.y + ((len(rows) - 1) / 2 - k) * 1.6 * th
                 left = t.kind == "label" and t.x > d.size[0]
@@ -626,6 +675,8 @@ class App:
         cv, k, (ox, oy, z), (w, dp, _) = self.cv, self.k, self.top, self.model.size
         cv.delete("sym")
         for n, u in enumerate(self.views):
+            if u.kind == "plan":
+                continue
             if u.line:
                 self._line_symbol(u, n)
                 continue
@@ -641,7 +692,7 @@ class App:
         if self.sketch and self.sketch["view"]:
             self._line_symbol(self.sketch["view"], None)
         self.hint.configure(text=(
-            "Drag a line to move it, drag an end to turn it, double-click to look the other way.  Click an arrow to switch an elevation."
+            "Drag a line to move it, drag an end to turn it or to crop the view, double-click to look the other way.  Click an arrow to switch an elevation."
             if not self.sketch else "Move to the side it should look at, then click.  Esc cancels." if self.sketch["side"] else
             f"Draw the {self.sketch['kind']} line: press and drag, or click two points.  Shift keeps 45\u00b0 steps.  Esc cancels."))
 

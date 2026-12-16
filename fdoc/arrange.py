@@ -19,7 +19,7 @@ class Text:
     x: float                               # centre
     y: float
     text: str
-    kind: str                              # dimension, level, label
+    kind: str                              # dimension, radius, level, label
     w: float = 0.0
     h: float = 0.0
     upright: bool = False                  # reads from the right, on height chains
@@ -35,7 +35,7 @@ class Text:
 class Line:
     a: tuple
     b: tuple
-    kind: str                              # chain, extension, leader, level
+    kind: str                              # chain, extension, radius, leader, level
     bad: bool = False
 
 
@@ -51,6 +51,8 @@ class Drawing:
     left_out: list = field(default_factory=list)
     clashes: list = field(default_factory=list)
     chains: list = field(default_factory=list)     # for step 6: (direction, offset, positions in mm)
+    arrows: list = field(default_factory=list)     # tip and direction of each radius arrow
+    radii: list = field(default_factory=list)      # for step 6: (part, centre and radius in mm, text)
 
     @property
     def extent(self):
@@ -103,6 +105,8 @@ def _bodies(shown, gap=60):
     """Pieces that stand apart in height, such as a cabinet and the shelf above it: [(u0, v0, u1, v1)], lowest first.
     Taken from the drawn lines, so the heights are exact."""
     out = []
+    if shown.view.kind == "plan":
+        return [(shown.u0, shown.v0, shown.u1, shown.v1)]
     for a, b in sorted(shown.lines + shown.cut_lines, key=lambda e: min(e[0][1], e[1][1])):
         box = [min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])]
         if out and box[1] <= out[-1][3] + gap:
@@ -126,7 +130,8 @@ def _positions(shown, axis, body):
         else:
             out.append([at, length])
     out = [(at, length / across) for at, length in out if at - lo > 1 and hi - at > 1]
-    return [(lo, 9.0)] + out + [(hi, 9.0)]
+    cut = [axis == 0 and o and abs(e - s) < 1 for o, e, s in zip(shown.open, (lo, hi), (shown.u0, shown.u1))]
+    return [(lo, 9.0)] * (not cut[0]) + out + [(hi, 9.0)] * (not cut[1])          # where the view stops is no edge
 
 
 def _thin(pos, s, wide, limit=8):
@@ -153,7 +158,12 @@ def _thin(pos, s, wide, limit=8):
 def _tiers(d, shown, axis, body, s, wide, already):
     """Up to three chains for one direction: parts, main divisions, overall. Repeats are dropped."""
     every = _positions(shown, axis, body)
+    if len(every) < 2:
+        d.left_out.append("widths: the line is too short to show two edges")
+        return []
     parts, gone = _thin([p for p in every if p[1] >= PART], s, wide)
+    if len(parts) < 2:
+        return []
     small = sorted({round(g) for g, _ in gone})
     if small:
         d.left_out.append(f"{len(gone)} {('width', 'height')[axis]} position(s): too close together for text at 1:{d.scale} "
@@ -168,6 +178,9 @@ def _tiers(d, shown, axis, body, s, wide, already):
         total, shown_sum = round(t[-1][0] - t[0][0]), sum(sig[1])
         if total != shown_sum:
             d.left_out.append(f"rounding: the {('width', 'height')[axis]} parts add up to {shown_sum}, the overall size is {total}")
+    if axis == 0 and any(shown.open):
+        d.left_out.append("cropped by the length of its line: no overall width")
+        return kept or [[parts[0], parts[-1]]]
     return kept + [[parts[0], parts[-1]]]
 
 
@@ -200,6 +213,8 @@ def _chains(d, shown, style, wide, already):
     _chain_set(d, _tiers(d, shown, 1, whole, s, wide, already), 1, shown.v0, 0.0, -1, style, wide)
     for i, b in enumerate(bodies):                            # widths: above each body, below when there is no room
         tiers = _tiers(d, shown, 0, b, s, wide, already)
+        if not tiers:
+            continue
         room = (bodies[i + 1][1] - b[3]) * s if i + 1 < len(bodies) else math.inf
         fits = [t for t in (tiers, tiers[-1:]) if CHAIN_FIRST + CHAIN_STEP * (len(t) - 1) + th + 1.6 < room]
         if fits and (len(fits[0]) == len(tiers) or i):
@@ -220,6 +235,64 @@ def _levels(d, shown, style, wide):
         d.lines.append(Line((W + 1.5, y), (W + 9.5, y), "level"))
         d.levels.append((W + 5.5, y))
         d.texts.append(Text(W + 5.5, y + 2.2 + th / 2 + .5, f"{b[3]:.0f}", "level", wide(f"{b[3]:.0f}"), th))
+
+
+# ---- radii ------------------------------------------------------------------------------------------------------
+def _radii(d, shown, style, wide, ink, limit=6):
+    """One dimension for each different radius, with how often it occurs. The line points at the centre.
+    A corner of several layers has several arcs round one centre: only the outer one gets a dimension."""
+    s, th, W = 1 / d.scale, style["text_mm"], d.size[0]
+    by, outer, inner = {}, [], set()
+    for a in sorted(shown.arcs, key=lambda a: -a["r"]):
+        if any(math.dist(a["centre"], b["centre"]) < 3 for b in outer):
+            inner.add(str(int(a['r'] + .505)))
+        else:
+            outer.append(a)
+            by.setdefault(str(int(a['r'] + .505)), []).append(a)
+    if inner - set(by):
+        d.left_out.append(f"inner radius {', '.join(sorted(inner - set(by), key=float))}: same corner as a larger one")
+    small = sorted((k for k in by if float(k) * s < .8), key=float)
+    if small:
+        d.left_out.append(f"radius {', '.join(small[:8])}: too small to point at on 1:{d.scale}")
+    order = sorted((k for k in by if k not in small), key=lambda k: (-len(by[k]), -float(k)))
+    if order[limit:]:
+        d.left_out.append(f"radius {', '.join(order[limit:][:8])}: more than {limit} different radii in one view")
+    for num in order[:limit]:
+        n = len(by[num])
+        text = f"{n}x R{num}" if n > 1 else f"R{num}"
+        w, best = wide(text), None
+        tries = [(L, way, a, t) for L in (5, 7, 10, 14, 19) for way in (1, -1) for a in by[num][:8] for t in a["angles"][::2]]
+        for L, way, a, t in tries:
+            x, y, r = math.cos(t), math.sin(t), a["r"] * s
+            if way < 0 and L > r * .9:
+                continue                                      # inside the curve the line must end before the centre
+            tip = (a["centre"][0] - shown.u0) * s + r * x, (a["centre"][1] - shown.v0) * s + r * y
+            end = tip[0] + way * L * x, tip[1] + way * L * y
+            box = Text(end[0] + math.copysign(w / 2 + .6, way * x), end[1], text, "radius", w, th)
+            b = box.box
+            pad = (b[0] - .4, b[1] - .4, b[2] + .4, b[3] + .4)
+            if b[2] > W + LEVEL_ZONE - .5 or any(_overlap(pad, q.box) or _hits(q.box, tip, end) for q in d.texts):
+                continue
+            if any(_hits(pad, q.a, q.b) or _cross(tip, end, q.a, q.b) or _on_top(tip, end, q.a, q.b) for q in d.lines):
+                continue
+            x0, y0, x1, y1 = min(tip[0], pad[0]), min(tip[1], pad[1]), max(tip[0], pad[2]), max(tip[1], pad[3])
+            near = [e for e in ink if min(e[0][0], e[1][0]) < x1 and max(e[0][0], e[1][0]) > x0
+                    and min(e[0][1], e[1][1]) < y1 and max(e[0][1], e[1][1]) > y0]
+            if any(_hits(pad, *e) or _on_top(tip, end, *e) for e in near):
+                continue
+            c = sum(_cross(tip, end, *e) for e in near) + L * .1
+            if best is None or c < best[0]:
+                best = c, box, tip, end, (way * x, way * y), a
+            if best[0] <= L * .1:
+                break                                         # nothing crossed; longer lines cannot be better
+        if not best:
+            d.left_out.append(f"radius {num}: no free place for its text")
+            continue
+        _, box, tip, end, way, a = best
+        d.texts.append(box)
+        d.lines.append(Line(tip, end, "radius"))
+        d.arrows.append((tip, way))
+        d.radii.append((a["part"], a["centre"], a["r"], text))
 
 
 # ---- labels -----------------------------------------------------------------------------------------------------
@@ -301,7 +374,7 @@ def _labels(d, shown, labels, style, wide, ink):
             run = (p, (x_run, p[1]))
             near = [e for e, x, lo, hi in reach if lo <= p[1] <= hi and x > p[0]]        # the run is horizontal
             never = (sum(_on_top(*run, *e) for e in near) + sum(_hits(b, *run) for b in taken)
-                     + sum(_on_top(*run, i.a, i.b, 1.0) for i in d.lines) + sum(abs(q[1] - p[1]) < 0.8 for q, _ in chosen))
+                     + sum(_on_top(*run, i.a, i.b, 1.0) or (i.kind == "radius" and _cross(*run, i.a, i.b)) for i in d.lines) + sum(abs(q[1] - p[1]) < 0.8 for q, _ in chosen))
             return never, sum(_cross(*run, *e) for e in near) * .6 + (W - p[0]) * .05        # crossing is only less nice
         p = min(pts, key=cost)
         if cost(p)[0]:
@@ -341,7 +414,7 @@ def _place_inside(d, shown, box, text, style, wide, ink, part):
                 t.y = min(max(y0 + fy * (y1 - y0), y0 + t.h / 2 + 1), y1 - t.h / 2 - 1)
                 b = t.box
                 room = (b[0] - .6, b[1] - .6, b[2] + .6, b[3] + .6)
-                if any(_hits(room, *e) for e in ink) or any(_overlap(room, q.box) for q in d.texts):
+                if any(_hits(room, *e) for e in ink) or any(_hits(room, q.a, q.b) for q in d.lines) or any(_overlap(room, q.box) for q in d.texts):
                     continue
                 if shown.owner[int(t.y / cell) * shown.nu + int(t.x / cell)] == part:
                     d.texts.append(t)
@@ -369,10 +442,10 @@ def check(d, ink):
         for q in d.lines[i + 1:]:
             if _on_top(p.a, p.b, q.a, q.b, .2):
                 bad(f"{p.kind} line on {q.kind} line", p, q)
-            elif "leader" in (p.kind, q.kind) and _cross(p.a, p.b, q.a, q.b):
+            elif {"leader", "radius"} & {p.kind, q.kind} and _cross(p.a, p.b, q.a, q.b):
                 bad(f"{p.kind} line crosses {q.kind} line", p, q)
-        if p.kind == "leader" and any(_on_top(p.a, p.b, *e, .15) for e in ink):
-            bad("leader runs along a part edge", p)
+        if p.kind in ("leader", "radius") and any(_on_top(p.a, p.b, *e, .15) for e in ink):
+            bad(f"{p.kind} line runs along a part edge", p)
 
 
 def arrange(shown, scale, labels, style, wide, already=None) -> Drawing:
@@ -380,7 +453,9 @@ def arrange(shown, scale, labels, style, wide, already=None) -> Drawing:
     d = Drawing(scale, ((shown.u1 - shown.u0) / scale, (shown.v1 - shown.v0) / scale))
     ink = _ink(d, shown)
     _chains(d, shown, style, wide, set() if already is None else already)
-    _levels(d, shown, style, wide)
+    if shown.view.kind != "plan":
+        _levels(d, shown, style, wide)
+    _radii(d, shown, style, wide, ink)
     _labels(d, shown, sorted(labels, key=lambda q: not q.get("inside")), style, wide, ink)
     check(d, ink)
     return d

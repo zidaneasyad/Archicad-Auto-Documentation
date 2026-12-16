@@ -21,9 +21,11 @@ fails = overlaps = n = left = 0
 t0 = time.time()
 for name in read.samples():
     m = Model(read.load_sample(name)[0])
-    views = [View(k, "elevation", d) for k, d in SIDES.items()] + [View.at_angle("Custom 35", 35), View.at_angle("Custom 200", 200)]
-    views += [View(f"A {f:.0%}", "section", (0, 1), m.size[1] * f + .013) for f in (.2, .5, .8)]
-    views += [View(f"B {f:.0%}", "section", (1, 0), m.size[0] * f + .013) for f in (.1, .5, .9)]
+    views = [View(k, "elevation", d) for k, d in SIDES.items()] + [View.at_angle("Custom 35", 35), View("Plan", "plan")]
+    (w, dp, _), y = m.size, m.suggest_cut(1)
+    views.append(View.by_line("Short line", "section", (w * .3, y), (w * 1.1, y)))
+    views += [View(f"A {f:.0%}", "section", (0, 1), m.size[1] * f + .013) for f in (.2, .5)]
+    views += [View(f"B {f:.0%}", "section", (1, 0), m.size[0] * f + .013) for f in (.1, .5)]
     by = {}
     for i, p in enumerate(m.parts):
         by.setdefault(p["material"], []).append(i)
@@ -49,7 +51,7 @@ for name in read.samples():
                         k = bisect_left(e, x - .5)
                         if k == len(e) or e[k] > x + .5:
                             wrong.append(f"{way} position {x:.1f} is no edge of the model")
-                if not any(t.kind == "level" and abs(float(t.text) - top) <= .5 for t in d.texts):
+                if v.kind != "plan" and not any(t.kind == "level" and abs(float(t.text) - top) <= .5 for t in d.texts):
                     wrong.append(f"no height mark at the top, {top:.1f}")
                 overlaps += bool(d.clashes)
                 if wrong:

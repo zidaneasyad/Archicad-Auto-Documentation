@@ -44,8 +44,8 @@ def own_angle(parts) -> float:
 class Model:
     """The parts in object coordinates, with the origin at the front left corner."""
 
-    def __init__(self, parts, turn: int | None = None):
-        self.source, base = parts, own_angle(parts)
+    def __init__(self, parts, turn: int | None = None, around=()):
+        self.source, self.around_source, base = parts, around or (), own_angle(parts)
         if turn is None:
             self._turn(base)
             turn = self._guess_front()
@@ -64,6 +64,8 @@ class Model:
             ax = list(zip(*(q for f in faces for lp in f for q in lp)))
             self.parts.append({**{k: p[k] for k in ("guid", "id", "type", "material")}, "faces": faces,
                                "box": [(min(a), max(a)) for a in ax]})
+        self.around = [{"faces": [[[(*self.local(q), q[2]) for q in lp] for lp in f] for f in p["faces"]]}
+                       for p in self.around_source]           # what stands nearby: background only, never measured
         self.size = tuple(max(p["box"][i][1] for p in self.parts) - min(p["box"][i][0] for p in self.parts) for i in range(3))
 
     def world(self, p):
@@ -139,8 +141,13 @@ class View:
         return p[0] * dy - p[1] * dx, p[2], p[0] * dx + p[1] * dy
 
     @property
+    def crop(self):
+        """A drawn line shows only what lies along it, like a section line in Archicad: (from, to) in u."""
+        return tuple(sorted(round(self.to_uvw((*p, 0))[0], 2) for p in self.line)) if self.line else None
+
+    @property
     def key(self):
-        return self.kind, self.look, self.cut
+        return self.kind, self.look, self.cut, self.crop
 
 
 # ---- helpers ----------------------------------------------------------------------------------------------------
@@ -164,21 +171,57 @@ def bridge(loops):
     return out
 
 
-def _clip(lp, w0):
-    """The part of a loop behind the cut."""
+def _clip(lp, k, at, sign=1):
+    """The part of a loop where coordinate k is above `at` (below it with sign -1)."""
     out = []
     for a, b in zip(lp, lp[1:] + lp[:1]):
-        if a[2] >= w0:
+        ia, ib = (a[k] - at) * sign >= 0, (b[k] - at) * sign >= 0
+        if ia:
             out.append(a)
-        if (a[2] >= w0) != (b[2] >= w0):
-            t = (w0 - a[2]) / (b[2] - a[2])
-            out.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), w0))
+        if ia != ib:
+            t = (at - a[k]) / (b[k] - a[k])
+            q = [x + t * (y - x) for x, y in zip(a, b)]
+            q[k] = at
+            out.append(tuple(q))
+    return out
+
+
+def arcs_in(lp):
+    """Rounded parts of a flat outline: [(centre, radius, start angle, sweep)].
+    Archicad turns an arc into equal pieces that touch the true circle at their middles (checked against the exact arcs of
+    walls, slabs and shells), so the distance from the centre to the middle of a piece is the exact radius."""
+    lp = [p[:2] for i, p in enumerate(lp) if math.dist(p[:2], lp[i - 1][:2]) > 1e-3]
+    n = len(lp)
+    if n < 4:
+        return []
+    ch = [(lp[(i + 1) % n][0] - lp[i][0], lp[(i + 1) % n][1] - lp[i][1]) for i in range(n)]
+    L = [math.hypot(*c) for c in ch]
+    turn = [math.atan2(a[0] * b[1] - a[1] * b[0], a[0] * b[0] + a[1] * b[1]) for a, b in zip(ch, ch[1:] + ch[:1])]
+
+    def goes_on(i):                                           # chord i and the next one belong to one circle
+        j = (i + 1) % n
+        return abs(L[i] - L[j]) < .02 * L[i] + .02 and .015 < abs(turn[i]) < .62
+    start = next((i for i in range(n) if not goes_on(i - 1)), 0)
+    out, i = [], 0
+    while i < n:
+        k = i
+        while k + 1 < n and goes_on((start + k) % n) and (k == i or abs(turn[(start + k) % n] - turn[(start + k - 1) % n]) < .02):
+            k += 1
+        if k - i >= 2:                                        # three chords or more
+            t = sum(turn[(start + m) % n] for m in range(i, k)) / (k - i)
+            c = sum(L[(start + m) % n] for m in range(i, k + 1)) / (k - i + 1)
+            r = c / 2 / math.tan(abs(t) / 2)
+            p, q = lp[(start + i) % n], lp[(start + i + 1) % n]
+            h, s = r, math.copysign(1, t)
+            d = math.dist(p, q)
+            m = ((p[0] + q[0]) / 2 - (q[1] - p[1]) / d * h * s, (p[1] + q[1]) / 2 + (q[0] - p[0]) / d * h * s)
+            out.append((m, r, math.atan2(p[1] - m[1], p[0] - m[0]), t * (k - i + 1)))
+        i = k + 1
     return out
 
 
 def _cut_loops(faces, w0):
     """Outline of a solid where the plane w = w0 goes through it."""
-    ends = defaultdict(list)
     segs = []
     for f in faces:
         x = []
@@ -189,6 +232,25 @@ def _cut_loops(faces, w0):
                     x.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
         x.sort()
         segs += [(a, b) for a, b in zip(x[::2], x[1::2]) if math.dist(a, b) > 1e-3]
+    return _chain(segs)
+
+
+def _outline(loops):
+    """Flat faces side by side -> their common outline. The top of a curved wall comes as many small quads."""
+    once = {}
+    for lp in loops:
+        for a, b in zip(lp, lp[1:] + lp[:1]):
+            k = tuple(sorted((tuple(round(x, 1) for x in a[:2]), tuple(round(x, 1) for x in b[:2]))))
+            if k in once:
+                del once[k]
+            elif k[0] != k[1]:
+                once[k] = (a[:2], b[:2])
+    return _chain(list(once.values()))
+
+
+def _chain(segs):
+    """Loose segments -> closed loops."""
+    ends = defaultdict(list)
     key = lambda p: (round(p[0], 1), round(p[1], 1))                                                   # noqa: E731
     for i, (a, b) in enumerate(segs):
         ends[key(a)].append((i, b))
@@ -256,26 +318,35 @@ def merge(segs, tol=0.35):
 class Shown:
     """fills (far to near), lines, cut lines and the visible area of every part."""
 
-    def __init__(self, model: Model, view: View, cells: int = 360):
-        self.view, w0 = view, view.cut
+    def __init__(self, model: Model, view: View, cells: int = 360, behind: "Shown | None" = None, margin: float = 400):
+        """behind = the view of the object itself: then this is its surroundings, from the same cut or from its front on."""
+        self.view, w0, parts, crop = view, view.cut, model.parts, view.crop or (-INF, INF)
+        self.window = (crop[0], -INF, crop[1], INF)
+        if behind:
+            b, parts = behind, model.around
+            w0 = b.near - 1 if w0 is None else w0
+            self.window = (max(crop[0], b.u0 - margin), b.v0 - margin, min(crop[1], b.u1 + margin), b.v1 + margin)
         self.cut_parts, self.cut_box = set(), {}
         faces = []                                           # (part, loops in uvw)
-        for i, p in enumerate(model.parts):
+        for i, p in enumerate(parts):
             faces += [(i, [[view.to_uvw(q) for q in lp] for lp in f]) for f in p["faces"]]
         if w0 is not None:
             by = defaultdict(list)
             for i, f in faces:
                 by[i].append(f)
-            caps = {i: _cut_loops(f, w0) for i, f in by.items()}
-            faces = [(i, [c for c in (_clip(lp, w0) for lp in f) if len(c) > 2]) for i, f in faces]
-            faces = [(i, f) for i, f in faces if f]
+            caps = {i: self._in_window(_cut_loops(f, w0)) for i, f in by.items()}
+            faces = [(i, [c for c in (_clip(lp, 2, w0) for lp in f) if len(c) > 2]) for i, f in faces]
         else:
             caps = {}
+        us = [q[0] for _, f in faces for lp in f for q in lp]
+        self.open = (bool(us) and min(us) < self.window[0] - .5, bool(us) and max(us) > self.window[2] + .5)    # cropped left, right
+        faces = [(i, f) for i, f in ((i, self._in_window(f)) for i, f in faces) if f]
         pts = [q for _, f in faces for lp in f for q in lp]
         if not pts:
             raise ValueError("this view shows nothing: the cut is outside the object")
         self.u0, self.u1 = min(q[0] for q in pts), max(q[0] for q in pts)
         self.v0, self.v1 = min(q[1] for q in pts), max(q[1] for q in pts)
+        self.near = min(q[2] for q in pts)
         self.cell = max(self.u1 - self.u0, self.v1 - self.v0, 1.0) / cells
         self.nu, self.nv = (int((b - a) / self.cell) + 2 for a, b in ((self.u0, self.u1), (self.v0, self.v1)))
         self.depth, self.owner = [INF] * (self.nu * self.nv), [-1] * (self.nu * self.nv)
@@ -293,7 +364,7 @@ class Shown:
             if loops:
                 self.cut_parts.add(i)
                 self._fill(loops, 0, 0, w0 - 0.5, i)
-                cut += [(a, b) for lp in loops for a, b in zip(lp, lp[1:] + lp[:1])]
+                cut += [(a, b) for lp in loops for a, b in zip(lp, lp[1:] + lp[:1]) if not self._on_crop(a, b)]
                 outer = [lp for lp in loops if sum(_inside(lp[0], o) for o in loops if o is not lp) % 2 == 0]
                 for o in outer:
                     fills.append((w0, i, [o] + [h for h in loops if h not in outer and _inside(h[0], o)], True))
@@ -307,6 +378,39 @@ class Shown:
         for c, i in enumerate(self.owner):
             if i >= 0:
                 self.seen[i].append(c)
+        self.arcs = [] if behind else self._arcs(faces, normals, caps)
+
+    def _in_window(self, loops):
+        for k, at, sign in ((0, self.window[0], 1), (0, self.window[2], -1), (1, self.window[1], 1), (1, self.window[3], -1)):
+            if abs(at) < INF:
+                loops = [c for c in (_clip(lp, k, at, sign) for lp in loops) if len(c) > 2]
+        return loops
+
+    def _on_crop(self, a, b):
+        """An edge that only exists because the view stops there is not drawn."""
+        return any(abs(a[k % 2] - at) < .01 and abs(b[k % 2] - at) < .01 for k, at in enumerate(self.window))
+
+    def _arcs(self, faces, normals, caps):
+        """Visible arcs that show their true shape: {centre, r, angles (where it is visible), part}. Stacked equal ones count once."""
+        level = defaultdict(list)
+        for k, (i, f) in enumerate(faces):
+            if normals[k] and abs(normals[k][2]) > .9995:
+                level[i, round(f[0][0][2], 1)] += f
+        flat = [(i, lp, w) for (i, w), loops in level.items() for lp in (_outline(loops) if len(loops) > 1 else loops)]
+        flat += [(i, lp, self.view.cut - .5) for i, loops in caps.items() for lp in loops]
+        out, eps, o = {}, max(1.5, 1.2 * self.cell), .8 * self.cell
+        for i, lp, w in flat:
+            for c, r, a0, sweep in arcs_in(lp):
+                see = []
+                for k in range(1, 10):
+                    a = a0 + sweep * k / 10
+                    x, y = math.cos(a), math.sin(a)
+                    if max(self.at(c[0] + (r + q) * x, c[1] + (r + q) * y) for q in (o, -o)) >= w - eps:
+                        see.append(a)
+                key = (round(c[0] / 2), round(c[1] / 2), round(r))
+                if len(see) >= 5 and len(see) > len(out.get(key, {"angles": ()})["angles"]):
+                    out[key] = {"centre": c, "r": r, "angles": see, "part": i}
+        return list(out.values())
 
     def _fill(self, loops, a, b, c, part):
         vs = [q[1] for lp in loops for q in lp]
@@ -333,6 +437,8 @@ class Shown:
                 for a, b in zip(lp, lp[1:] + lp[:1]):
                     if w0 is not None and a[2] < w0 + .01 and b[2] < w0 + .01:
                         continue                              # lies in the cut: drawn by the cut line
+                    if self._on_crop(a, b):
+                        continue
                     key = tuple(sorted((tuple(round(x, 1) for x in a), tuple(round(x, 1) for x in b))))
                     own[(i, key)].append((k, a, b))
         out, eps = [], max(1.5, 1.2 * self.cell)

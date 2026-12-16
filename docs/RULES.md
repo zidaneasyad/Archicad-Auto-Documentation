@@ -46,7 +46,7 @@ Drafts (confidence L) unless marked **[MB]** = used on the MSQM minibar, 2026-12
 | S3 | Cut parts get the heaviest line and their material's fill; what lies beyond is light. |
 
 ## T. Tidy-up rules built into `fdoc/arrange.py`
-Marked **[E]** = checked by `scripts/check_engine.py` on four samples (288 drawings, scales 1:5-1:20, text 2.0 and 3.5 mm).
+Marked **[E]** = checked by `scripts/check_engine.py` on four samples (264 drawings, scales 1:5-1:20, text 2.0 and 3.5 mm).
 | ID | Rule |
 |---|---|
 | T1 | **[E]** Each side has one job: heights left, widths above each body, height marks and leaders right, short texts inside their part. |
@@ -57,3 +57,7 @@ Marked **[E]** = checked by `scripts/check_engine.py` on four samples (288 drawi
 | T6 | **[E]** Right-hand labels keep the order of the points they refer to, so leaders cannot cross each other. A leader never runs along an edge; crossing a part edge is allowed but avoided. |
 | T7 | Inner sizes already shown in another view are not repeated. Sections are arranged first. |
 | T8 | When rounded parts do not add up to the overall size, the notes say so. |
+| T9 | **[E]** Each different radius is dimensioned once per view, with its count ("4x R51"). Concentric arcs of one corner: only the outer one; the rest goes to the notes. At most six per view. |
+| T10 | Archicad's mesh pieces touch the true circle at their middles, so a radius is measured from the centre to the middle of a piece, not to a corner (that gives 0.4 % too much). Compared with the exact arcs of slabs, shells and walls on four samples, 2026-12-16. |
+| T11 | A drawn line crops the view to its own length. The place where the view stops is not an edge: it gets no dimension, and there is no overall width. |
+| T12 | Surroundings are background: pale, always behind the furniture, clipped at the cut or at the furniture's front. No dimensions or labels, not part of the overlap check; texts over them get a white backing. |

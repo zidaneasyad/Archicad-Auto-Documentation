@@ -15,4 +15,6 @@ els = ac.api("GetAllElements")["elements"]          # Archicad's own command: li
 det = ac.call("GetDetailsOfElements", {"elements": els, "fields": ["elementId", "type", "id"]})["detailsOfElements"]
 ids = [e for e, d in zip(els, det) if d.get("id", "").startswith(tuple(prefix))]
 p = read.parts(ac, ids)
-print(name, len(ids), "elements,", len(p), "with a body ->", read.save_sample(name, p, read.styles(ac)).name)
+near = read.around(ac, p) if p else []
+print(name, len(ids), "elements,", len(p), "with a body ->", read.save_sample(name, p, read.styles(ac), near).name,
+      f"{len(near)} elements around it")

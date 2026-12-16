@@ -52,6 +52,7 @@ def styles(ac: Tapir) -> dict:
     att = lambda t: sorted(a["name"] for a in ac.call("GetAttributesByType", {"attributeType": t})["attributes"])  # noqa: E731
     return {
         "dimension": fav("Dimension"),
+        "radial": fav("RadialDimension"),
         "label": [n for n in fav("Label") if not any(w in n for w in NOT_FURNITURE_LABEL)],
         "units": [s["name"] for s in ac.call("GetDimensionStandards")["dimensionStandards"]],
         "layer": att("Layer"),
@@ -72,12 +73,31 @@ def selection(ac: Tapir) -> list[dict]:
     return got
 
 
-def save_sample(name: str, p: list[dict], s: dict) -> Path:
+def around(ac: Tapir, p: list[dict], reach: float = 400, most: int = 200) -> list[dict]:
+    """Elements near these parts, on layers that are visible now: the background of elevations and sections."""
+    mine = {x["guid"].lower() for x in p}
+    pts = [q for x in p for f in x["faces"] for lp in f for q in lp]
+    lo, hi = [min(q[k] for q in pts) for k in range(3)], [max(q[k] for q in pts) for k in range(3)]
+    ids = [{"elementId": e["elementId"]} for e in ac.api("GetAllElements")["elements"] if e["elementId"]["guid"].lower() not in mine]
+    if ids:
+        ids = ac.call("FilterElements", {"elements": ids, "filters": ["IsVisibleByLayer"]})["elements"]
+    close = []
+    for i in range(0, len(ids), 500):
+        for e, b in zip(ids[i:i + 500], ac.call("Get3DBoundingBoxes", {"elements": ids[i:i + 500]})["boundingBoxes3D"]):
+            b = b.get("boundingBox3D")
+            if b:
+                gap = max(max(b[a + "Min"] * 1000 - h, g - b[a + "Max"] * 1000) for a, g, h in zip("xyz", lo, hi))
+                if gap < reach:
+                    close.append((gap, len(close), e))
+    return [x for x in parts(ac, [e for *_, e in sorted(close)[:most]]) if x["type"] not in ("Zone", "Opening")]
+
+
+def save_sample(name: str, p: list[dict], s: dict, near: list[dict]) -> Path:
     if not p:
         raise TapirError(f"{name}: no matching elements")
     SAMPLES.mkdir(parents=True, exist_ok=True)
     f = SAMPLES / f"{name}.json"
-    f.write_text(json.dumps({"parts": p, "styles": s}), "utf-8")
+    f.write_text(json.dumps({"parts": p, "styles": s, "around": near}), "utf-8")
     return f
 
 
@@ -85,6 +105,6 @@ def samples() -> list[str]:
     return sorted(f.stem for f in SAMPLES.glob("*.json")) if SAMPLES.exists() else []
 
 
-def load_sample(name: str) -> tuple[list[dict], dict]:
+def load_sample(name: str) -> tuple[list[dict], dict, list[dict]]:
     d = json.loads((SAMPLES / f"{name}.json").read_text("utf-8"))
-    return d["parts"], d["styles"]
+    return d["parts"], d["styles"], d.get("around", [])
