@@ -1,0 +1,79 @@
+{
+  "project": "test",
+  "archicad": 30,
+  "sheet": {
+    "size": "A3",
+    "landscape": true,
+    "language": "en"
+  },
+  "scales": [
+    5,
+    10,
+    20,
+    25
+  ],
+  "layers": {
+    "furniture": "Interior - Furniture ",
+    "dimension": "Dimensioning - Detail",
+    "label": "Annotation - Label",
+    "elevation_marker": "Marker - Elevation",
+    "section_marker": "Marker - Section",
+    "detail_marker": "Marker - Detail"
+  },
+  "views": {
+    "layer_combination": "FDOC - Furniture",
+    "layer_combination_status": "created 2026-12-16",
+    "graphic_override": "FDOC - Furniture Detail",
+    "mvo_plan": "03 Building Plans",
+    "mvo_section": "05 Sections and Elevations",
+    "pen_set": "05 Detailing",
+    "dimension_standard": "Plain Millimeter",
+    "folder": "FDOC - Furniture"
+  },
+  "favorites": {
+    "dimension": "Dimension",
+    "label": "Label - Text",
+    "elevation": "Elevation - Simple",
+    "detail": "Generic Detail"
+  },
+  "pilots": {
+    "msqm_minibar": "N3DR-MSQM5-G02-",
+    "msqm_wardrobe": "N3DR-MSQM5-G00-",
+    "msqm_tv_bench": "N3DR-MSQM5-G03-",
+    "living_table": "N3DR-LT5-",
+    "tv_cabinet": "N3DR-TVCAB-",
+    "wooden_table": "N3DR-WTABLE2-"
+  },
+  "style": {
+    "font": "Arial Narrow",
+    "text_mm": 2.0,
+    "title_font": "Arial",
+    "title_mm": 3.5,
+    "text_pen": 1,
+    "thin_pen": 1,
+    "cut_pen": 41,
+    "overrides": [
+      {
+        "name": "FDOC - Timber",
+        "material": "Plywood",
+        "cut": "#C0AFA2",
+        "beyond": "#E6DED8",
+        "flat": true
+      },
+      {
+        "name": "FDOC - Stone",
+        "material": "Stone - Finish",
+        "cut": "#E4DED0",
+        "beyond": "#F2EEE0"
+      },
+      {
+        "name": "FDOC - Metal",
+        "material": "Steel",
+        "cut": "#848484",
+        "beyond": "#A8A8A8",
+        "flat": true
+      }
+    ],
+    "hatch_pen": 62
+  }
+}

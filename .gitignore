@@ -1,0 +1,7 @@
+# generated per object; may hold client data
+out/*
+!out/.gitkeep
+__pycache__/
+*.pyc
+# client drawings: never commit
+reference/

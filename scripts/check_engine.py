@@ -1,0 +1,60 @@
+"""Acceptance check of the tidy-up engine on every saved sample. Opens no window and does not need Archicad.
+
+Each view is arranged at several scales and text sizes, with the materials labelled and a long text on the twelve largest
+parts. Fails when anything overlaps, or when a dimension or height differs from the model by more than 0.5 mm.
+"""
+import sys
+import time
+from bisect import bisect_left
+import tkinter as tk
+from tkinter import font
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fdoc import arrange, read                                         # noqa: E402
+from fdoc.frame import SIDES, Model, Shown, View                       # noqa: E402
+
+root = tk.Tk()
+root.withdraw()
+ruler = font.Font(family="Arial Narrow", size=-1000)
+fails = overlaps = n = left = 0
+t0 = time.time()
+for name in read.samples():
+    m = Model(read.load_sample(name)[0])
+    views = [View(k, "elevation", d) for k, d in SIDES.items()] + [View.at_angle("Custom 35", 35), View.at_angle("Custom 200", 200)]
+    views += [View(f"A {f:.0%}", "section", (0, 1), m.size[1] * f + .013) for f in (.2, .5, .8)]
+    views += [View(f"B {f:.0%}", "section", (1, 0), m.size[0] * f + .013) for f in (.1, .5, .9)]
+    by = {}
+    for i, p in enumerate(m.parts):
+        by.setdefault(p["material"], []).append(i)
+    big = sorted(range(len(m.parts)), key=lambda i: -(m.parts[i]["box"][0][1] - m.parts[i]["box"][0][0]) *
+                 (m.parts[i]["box"][2][1] - m.parts[i]["box"][2][0]))[:12]
+    labels = [{"text": k or "TBC", "parts": v, "inside": False} for k, v in by.items()]
+    labels += [{"text": f"Drawer for refreshments {i}", "parts": [i], "inside": True} for i in big]
+    for v in views:
+        g = Shown(m, v)
+        uv = [v.to_uvw(q) for p in m.parts for f in p["faces"] for lp in f for q in lp]
+        uv += [(*q, 0) for line in g.cut_lines for q in line]             # where the cut meets a curve there is no corner
+        edges = [sorted({round(q[k], 2) for q in uv}) for k in (0, 1)]
+        top = g.v1
+        for scale in (5, 10, 20):
+            for text in (2.0, 3.5):
+                d = arrange.arrange(g, scale, labels, {"text_mm": text}, lambda s: ruler.measure(s) / 716 * text)
+                n += 1
+                left += len(d.left_out)
+                wrong = list(d.clashes)
+                for way, _, at in d.chains:
+                    for x in at:
+                        e = edges[way == "v"]
+                        k = bisect_left(e, x - .5)
+                        if k == len(e) or e[k] > x + .5:
+                            wrong.append(f"{way} position {x:.1f} is no edge of the model")
+                if not any(t.kind == "level" and abs(float(t.text) - top) <= .5 for t in d.texts):
+                    wrong.append(f"no height mark at the top, {top:.1f}")
+                overlaps += bool(d.clashes)
+                if wrong:
+                    fails += 1
+                    if fails <= 25:
+                        print(f"{name} {v.name} 1:{scale} text {text}: {wrong[:3]}")
+print(f"{n} drawings, {overlaps} with an overlap, {fails - overlaps} with a wrong position, {left} notes, {time.time() - t0:.0f} s")
+sys.exit(bool(fails))

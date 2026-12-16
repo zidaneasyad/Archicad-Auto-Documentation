@@ -1,0 +1,90 @@
+"""Step 1, read: selected elements -> parts with solid geometry, and the styles the project offers. Never writes."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from .tapir import Tapir, TapirError
+
+SAMPLES = Path(__file__).resolve().parents[1] / "out" / "samples"
+BATCH = 50                                                    # large 3D batches have crashed Archicad before
+NOT_FURNITURE_LABEL = ("Zone", "Door", "Window", "Keynote", "Stair", "Skin")
+
+
+def _find(d, key):
+    """First value stored under <key>, at any depth: each element type keeps its material somewhere else."""
+    if isinstance(d, dict):
+        if key in d:
+            return d[key]
+        d = list(d.values())
+    if isinstance(d, list):
+        for v in d:
+            hit = _find(v, key)
+            if hit:
+                return hit
+    return None
+
+
+def parts(ac: Tapir, ids: list[dict]) -> list[dict]:
+    """[{guid, id, type, material, faces}]; a face is a list of loops (outline first, then holes) of mm points."""
+    names = {a["attributeId"]["guid"]: a["name"]
+             for a in ac.call("GetAttributesByType", {"attributeType": "BuildingMaterial"})["attributes"]}
+    out = []
+    for i in range(0, len(ids), BATCH):
+        some = [{"elementId": e["elementId"]} for e in ids[i:i + BATCH]]
+        for e, d, g in zip(some, ac.details(some), ac.geometry(some)):
+            faces = []
+            for b in g.get("bodies", []):
+                v = [(p["x"] * 1000, p["y"] * 1000, p["z"] * 1000) for p in b["vertices"]]
+                for f in b["polygons"]:
+                    loops = [f["vertexIds"]] + [h["vertexIds"] if isinstance(h, dict) else h for h in f.get("holes") or []]
+                    faces.append([[v[k] for k in lp] for lp in loops])
+            if faces:
+                m = _find(d.get("details"), "buildingMaterialId") or {}
+                out.append({"guid": e["elementId"]["guid"], "id": d.get("id", ""), "type": d.get("type", ""),
+                            "material": names.get(m.get("guid"), ""), "faces": faces})
+    return out
+
+
+def styles(ac: Tapir) -> dict:
+    """Names for the selectors, straight from the open project."""
+    fav = lambda t: ac.call("GetFavoritesByType", {"elementType": t})["favorites"]                    # noqa: E731
+    att = lambda t: sorted(a["name"] for a in ac.call("GetAttributesByType", {"attributeType": t})["attributes"])  # noqa: E731
+    return {
+        "dimension": fav("Dimension"),
+        "label": [n for n in fav("Label") if not any(w in n for w in NOT_FURNITURE_LABEL)],
+        "units": [s["name"] for s in ac.call("GetDimensionStandards")["dimensionStandards"]],
+        "layer": att("Layer"),
+        "layer_combination": att("LayerCombination"),
+        "graphic_override": [c["name"] for c in ac.call("GetGraphicOverrideCombinations")["graphicOverrideCombinations"]],
+        "mvo": [o["name"] for o in ac.call("GetModelViewOptions")["modelViewOptions"]],
+        "pen_set": att("PenTable"),
+    }
+
+
+def selection(ac: Tapir) -> list[dict]:
+    ids = ac.selected()
+    if not ids:
+        raise TapirError("Nothing is selected in Archicad. Select the furniture, then read again.")
+    got = parts(ac, ids)
+    if not got:
+        raise TapirError("The selected elements have no 3D body.")
+    return got
+
+
+def save_sample(name: str, p: list[dict], s: dict) -> Path:
+    if not p:
+        raise TapirError(f"{name}: no matching elements")
+    SAMPLES.mkdir(parents=True, exist_ok=True)
+    f = SAMPLES / f"{name}.json"
+    f.write_text(json.dumps({"parts": p, "styles": s}), "utf-8")
+    return f
+
+
+def samples() -> list[str]:
+    return sorted(f.stem for f in SAMPLES.glob("*.json")) if SAMPLES.exists() else []
+
+
+def load_sample(name: str) -> tuple[list[dict], dict]:
+    d = json.loads((SAMPLES / f"{name}.json").read_text("utf-8"))
+    return d["parts"], d["styles"]

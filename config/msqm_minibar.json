@@ -1,0 +1,52 @@
+{
+  "object": "msqm_minibar",
+  "title": "Minibar",
+  "project_config": "test.json",
+  "prefix": "N3DR-MSQM5-",
+  "ids": ["N3DR-MSQM5-G02-", "N3DR-MSQM5-G01-"],
+  "equipment": ["G02-009"],
+  "views": [
+    {"key": "S1", "id": "FDOC-MB-1", "name": "Minibar Section 1", "scale": 10, "axis": "x",
+     "start": [32.04, 0.490], "end": [32.72, 0.490], "depth": 0.30, "zoom": [31.75, -0.15, 33.05, 2.15],
+     "note": "through the depth, across the fridge; back of the cabinet on the left",
+     "chains": [
+       {"dir": "v", "at": ["G02-010-01", "min", -14], "points": ["floor", "G02-010-01.z0", "G02-010-01.z1", "G02-015-03.z1", "G02-022-02.z1", "G01-004.z0", "G01-019.z0", "G01.z1"]},
+       {"dir": "h", "z": ["G02-022-02.z1", 8], "points": ["G02-010-01.u0", "G02-010-01.u1", "G02-011-00.u0", "G02-011-00.u1"]},
+       {"dir": "h", "z": ["G02-022-02.z1", 15], "points": ["G02-010-01.u0", "G02-011-00.u1"]},
+       {"dir": "h", "z": ["G01-004.z0", -6], "points": ["G01-006-00.u0", "G01-072-01-01.u1"]},
+       {"dir": "h", "z": ["G01.z1", 6], "points": ["G01-019.u0", "G01-019.u1"]}
+     ],
+     "levels": [["G02-022-00", "u1", "z1", 15], ["G01-005", "u1", "z1", 42], ["G01-020", "u1", "z1", 50]],
+     "labels": [
+       {"part": "G02-009", "text": "CUPBOARD SPACE FOR\nMINIBAR FRIDGE"},
+       {"part": "G02-082-02", "text": "TOP DRAWER FOR REFRESHMENTS\nAMENITIES", "dz": 5},
+       {"part": "G02-011-00", "text": "TIMBER VENEER\nJOINERY", "leader": [9, 0], "fz": 0.5},
+       {"part": "G02-022-00", "text": "STONE TOP", "leader": [9, -5]},
+       {"part": "G01-072-01-01", "text": "SHELF", "leader": [14, 0], "fz": 0.8},
+       {"part": "G01-007", "text": "GLASSES\nSHELF", "leader": [18, 0], "fu": 0.95}
+     ]},
+    {"key": "S2", "id": "FDOC-MB-2", "name": "Minibar Section 2", "scale": 5, "axis": "y",
+     "start": [32.350, -0.06], "end": [32.350, 0.84], "depth": 0.27, "zoom": [-0.22, -0.12, 1.07, 1.08],
+     "note": "along the front, through the drawers; looks to the back, drawers on the left",
+     "chains": [
+       {"dir": "v", "at": ["G02-010-02", "min", -18], "points": ["floor", "G02-010-02.z0", "G02-010-02.z1", "G02-015-00.z1", "G02-023-01.z1"]},
+       {"dir": "v", "at": ["G02-010-02", "min", -9], "points": ["G02-093.z0", "G02-093.z1", "G02-081-02.z0", "G02-081-01-03.z1", "G02-080-02.z0", "G02-080-01-03.z1"]},
+       {"dir": "v", "at": ["G02-010-00", "max", 36], "points": ["G02-009.z0", "G02-009.z1", "G02-082-02.z0", "G02-082-01-01.z1"]},
+       {"dir": "h", "z": ["G02-023-01.z1", 8], "points": ["G02-010-02.u0", "G02-010-02.u1", "G02-012-00.u0", "G02-012-00.u1", "G02-010-00.u0", "G02-010-00.u1"]},
+       {"dir": "h", "z": ["G02-023-01.z1", 16], "points": ["G02-010-02.u0", "G02-010-00.u1"]},
+       {"dir": "h", "z": ["floor", -9], "points": ["G02-010-02.u0", "G02-009.u0", "G02-009.u1", "G02-010-00.u1"]}
+     ],
+     "levels": [["G02-022-01", "u1", "z1", 20]],
+     "labels": [
+       {"part": "G02-009", "text": "CUPBOARD SPACE FOR MINIBAR FRIDGE"},
+       {"part": "G02-082-02", "text": "TOP DRAWER FOR REFRESHMENTS AMENITIES", "dz": 11},
+       {"part": "G02-080-02", "text": "DRAWER FOR\nGLASS/ MUGS", "dz": 12},
+       {"part": "G02-081-02", "text": "DRAWER FOR\nGLASS/ MUGS", "dz": 12},
+       {"part": "G02-093", "text": "DRAWER FOR WINE\nGLASSES"},
+       {"part": "G02-022-01", "text": "STONE TOP", "leader": [9, -4], "fz": 0.5},
+       {"part": "G02-010-00", "text": "TIMBER VENEER\nJOINERY", "leader": [9, 0], "fz": 0.45},
+       {"part": "G02-018", "text": "BRONZE METAL\nBASE PLATE", "leader": [9, 0], "fu": 0.99},
+       {"part": "G02-078", "text": "BRONZE METAL\nLEG", "leader": [16, 0], "fu": 0.5, "fz": 0.4}
+     ]}
+  ]
+}

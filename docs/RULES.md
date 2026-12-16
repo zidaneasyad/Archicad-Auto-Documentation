@@ -1,0 +1,59 @@
+# Drafting rules
+
+How a piece of furniture becomes a drawing. This is the part worth keeping: the sheets are proofs of the rules.
+Drafts (confidence L) unless marked **[MB]** = used on the MSQM minibar, 2026-12-16, or **[REF]** = seen on the reference sheets.
+
+## V. Views
+| ID | Rule |
+|---|---|
+| V1 | Front = the face with the most doors, drawers or open recesses. If none stands out, the longest face. The user can override it. |
+| V2 | Elevation line: just outside the piece, length = piece width, depth limit just behind it. |
+| V3 | Section A crosses the width, section B the depth. Try several positions and keep the one that crosses the most different parts. |
+| V4 | Never cut along the inside of a board parallel to the cut, or down the centre of a leg. Move the cut to the nearest clear space. |
+| V6 | **[MB][REF]** Depth section goes through the main content (the fridge); front section goes through the drawers, so every drawer box is cut. |
+| V7 | **[MB]** Looking direction: the line runs so that the back of the piece is on the left in the depth section. |
+| V5 | Two opposite sides that match within 1 mm: draw one, title it for both. |
+
+## D. Dimensions
+| ID | Rule |
+|---|---|
+| D1 | Three chains outward from the piece: part positions, main divisions, overall. Overall is always outermost. |
+| D2 | Each size appears once on the sheet, in the view that shows it best. |
+| D3 | Widths on the front, depths on the side, heights on the front or a section. Board thickness only in sections and details. |
+| D4 | Points closer than 1 mm are one point. |
+| D5 | A gap too narrow for its text at the sheet scale goes to a detail, not into the chain. |
+| D6 | Attach to the element when Archicad allows it. Otherwise use a fixed point and flag it. |
+| D8 | **[MB]** Main height chain: floor, then the top of each body part. A shadow gap (5 mm) is counted in the part above it and not shown separately. |
+| D9 | **[MB][REF]** Drawer heights get their own chain, nearer to the piece than the main heights. |
+| D10 | **[MB][REF]** Worktop and shelf surfaces get a filled black level triangle. |
+| D11 | **[MB]** A point is written as part + edge (`G02-010-02.z1`), never as a number, so a rerun follows the model. |
+| D7 | Leaning legs: dimension the foot and the top position, plus the angle. Round parts: diameter. |
+
+## L. Labels
+| ID | Rule |
+|---|---|
+| L1 | **[MB][REF]** Say what the space is for first (`DRAWER FOR GLASS/ MUGS`), then the main materials once (`TIMBER VENEER JOINERY`). |
+| L2 | **[MB][REF]** CAPITALS, Arial Narrow 2.0 mm, no material codes. |
+| L3 | **[MB][REF]** Text sits inside the space it names. Only thin parts get a leader: a dot on the part, horizontal or one right-angle bend. |
+| L4 | **[MB]** Leader texts stand between the piece and the outer dimension chain, so no leader crosses a chain. |
+| L5 | Material not known from the model or the material file: "TBC". |
+
+## S. Sheet
+| ID | Rule |
+|---|---|
+| S1 | One scale for all main views. Details have their own. |
+| S2 | Front, sides and sections share a floor line. Plan and front share their left and right edges. |
+| S3 | Cut parts get the heaviest line and their material's fill; what lies beyond is light. |
+
+## T. Tidy-up rules built into `fdoc/arrange.py`
+Marked **[E]** = checked by `scripts/check_engine.py` on four samples (288 drawings, scales 1:5-1:20, text 2.0 and 3.5 mm).
+| ID | Rule |
+|---|---|
+| T1 | **[E]** Each side has one job: heights left, widths above each body, height marks and leaders right, short texts inside their part. |
+| T2 | An edge is worth a dimension when it runs across at least 18 % of the body; 55 % makes it a main division. |
+| T3 | **[E]** A number needs its own width plus 0.8 mm. If not, the weaker of the two edges is dropped and listed; only the outer gaps may carry their number outside. |
+| T4 | Pieces more than 60 mm apart in height (shelf above cabinet) get their own width chains and height mark. |
+| T5 | **[E]** An extension line starts after the chain before it, so it never runs through that chain's numbers. |
+| T6 | **[E]** Right-hand labels keep the order of the points they refer to, so leaders cannot cross each other. A leader never runs along an edge; crossing a part edge is allowed but avoided. |
+| T7 | Inner sizes already shown in another view are not repeated. Sections are arranged first. |
+| T8 | When rounded parts do not add up to the overall size, the notes say so. |
