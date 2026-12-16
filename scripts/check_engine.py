@@ -21,7 +21,9 @@ fails = overlaps = n = left = 0
 t0 = time.time()
 for name in read.samples():
     m = Model(read.load_sample(name)[0])
-    views = [View(k, "elevation", d) for k, d in SIDES.items()] + [View.at_angle("Custom 35", 35), View("Plan", "plan", cut=-m.suggest_cut(2))]
+    views = [View(k, "elevation", d) for k, d in SIDES.items()] + [View.at_angle("Custom 35", 35), View("Plan low", "plan", cut=-m.suggest_cut(2))]
+    h = m.plan_cut()
+    views.append(View("Plan", "plan", cut=h and -h))
     (w, dp, _), y = m.size, m.suggest_cut(1)
     views.append(View.by_line("Short line", "section", (w * .3, y), (w * 1.1, y)))
     views += [View(f"A {f:.0%}", "section", (0, 1), m.size[1] * f + .013) for f in (.2, .5)]

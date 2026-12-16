@@ -388,7 +388,8 @@ class App:
         x, y = self.model.suggest_cut(0), self.model.suggest_cut(1)
         self.views += [View.by_line("Section A", "section", (-m, y), (w + m, y), 1),
                        View.by_line("Section B", "section", (x, -m), (x, d + m), -1)]
-        self.views.append(View("Plan", "plan", cut=-self.model.suggest_cut(2)))
+        h = self.model.plan_cut()
+        self.views.append(View("Plan", "plan", cut=h and -h))
         self.picked = self.sketch = None
         self.shown, self.tab = {}, "Top"
         self._unit_cuts()

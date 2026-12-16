@@ -46,7 +46,7 @@ Drafts (confidence L) unless marked **[MB]** = used on the MSQM minibar, 2026-12
 | S3 | Cut parts get the heaviest line and their material's fill; what lies beyond is light. |
 
 ## T. Tidy-up rules built into `fdoc/arrange.py`
-Marked **[E]** = checked by `scripts/check_engine.py` on six samples (468 drawings, scales 1:5-1:20, text 2.0 and 3.5 mm).
+Marked **[E]** = checked by `scripts/check_engine.py` on six samples (504 drawings, scales 1:5-1:20, text 2.0 and 3.5 mm).
 | ID | Rule |
 |---|---|
 | T1 | **[E]** Each side has one job: heights left, widths above each body, height marks and leaders right, short texts inside their part. |
@@ -65,4 +65,5 @@ Marked **[E]** = checked by `scripts/check_engine.py` on six samples (468 drawin
 | T14 | **[E]** Edges less than 0.75 mm apart are one edge with one value in all views: largest flat face, else the exact arc, else the longest edge. Overall sizes run to the outermost surface. |
 | T15 | Round parts up to 80 mm, longer than five times their width, are dimensioned to the centre line. |
 | T16 | Sloping edges longer than 15 % of the view and 12 mm on paper get an angle to the upright or the level. Angles less than 1.5 degrees apart (the two sides of a tapering part) are shown once. |
+| T18 | The plan is cut through the body: at a height where parts of at least 60 mm high together reach across 90 % of the footprint. No such height (a table): seen from above. |
 | T17 | **[E]** A detail has its own scale, always larger than its view, and may repeat sizes. It follows its view when that is moved or turned. |

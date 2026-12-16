@@ -5,6 +5,25 @@ One piece of native Archicad furniture in, dimensioned and labelled detail secti
 Status: the window (`fdoc_app.py`) and the tidy-up engine work: they read, arrange and preview any selected piece. Drawing
 in Archicad is not built yet. The older script below draws the MSQM minibar only. Start with `docs/APP_PLAN.md`.
 
+![The window: section lines on the top view](docs/images/window-top.png)
+
+## Use it from Archicad
+1. Download [`tapir/FDOC_Tapir.py`](tapir/FDOC_Tapir.py). It is one file, with nothing else to install.
+2. Add it to the scripts of the Tapir palette.
+3. Select a piece of furniture, start the script, pick the project and click **Read selection**.
+
+It only reads from Archicad. Settings and label texts are kept in `Documents/FDOC`.
+
+## Test drawings
+Made by the tool without any manual correction. More in [`docs/images`](docs/images).
+
+| | |
+|---|---|
+| ![Wardrobe](docs/images/wardrobe.png) Wardrobe: units side by side, a section through each | ![Armchair](docs/images/armchair.png) Armchair: radii, angles, bends |
+| ![Minibar](docs/images/minibar.png) Minibar: drawers, a separate shelf above | ![TV cabinet](docs/images/tv-cabinet.png) TV cabinet: rounded body |
+| ![Wooden table](docs/images/wooden-table.png) Table: plan seen from above | ![Detail](docs/images/detail.png) An enlarged detail of a section |
+
+## Run from source
 ```
 python fdoc_app.py                                 # window; reads the selection in Archicad
 python fdoc_app.py --sample Minibar                # window with a saved piece, no Archicad needed
@@ -17,6 +36,7 @@ python scripts/document.py msqm_minibar --restyle  # also rebuild the graphic ov
 
 | Path | What it is |
 |---|---|
+| `tapir/FDOC_Tapir.py` | The window as one file, built by `scripts/build_tapir.py`. Do not edit it; change `fdoc/` and build again |
 | `docs/PLAN.md` | Scope, drawing set, milestones, risks, open decisions |
 | `docs/STYLE.md` | The measured style of the reference sheets |
 | `docs/RULES.md` | Drafting rules: where to cut, what to dimension, how to label |

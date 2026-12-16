@@ -130,6 +130,21 @@ class Model:
             score.append((sum(1 for c in g.seen.values() if len(c) > 8), -k))
         return -max(score)[1]
 
+    def plan_cut(self):
+        """Height for the plan: through the body, where what is cut reaches across the whole footprint. None = look from
+        above, for a table or anything else with only legs under a top."""
+        lo, hi = min(p["box"][2][0] for p in self.parts), max(p["box"][2][1] for p in self.parts)
+        best = None
+        for i in range(4, 57):
+            at = lo + (hi - lo) * i / 60 + .013
+            hit = [p["box"] for p in self.parts if p["box"][2][0] < at < p["box"][2][1] and p["box"][2][1] - p["box"][2][0] >= 60]
+            if hit and all(max(b[k][1] for b in hit) - min(b[k][0] for b in hit) > .9 * self.size[k] for k in (0, 1)):
+                near = sum(1 for p in self.parts for e in p["box"][2] if abs(e - at) < 3)
+                score = len(hit) - near - abs(i / 60 - .5) * 2
+                if best is None or score > best[0]:
+                    best = score, at
+        return best and best[1]
+
     def suggest_cut(self, axis: int, lo=None, hi=None) -> float:
         """Crosses the most parts, but never runs inside a board that lies parallel to the cut. lo, hi: only in this stretch."""
         if lo is None:
