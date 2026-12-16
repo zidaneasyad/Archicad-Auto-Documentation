@@ -1,6 +1,6 @@
 # Plan: FDOC as a tool with its own window
 
-Written 2026-12-16. **Steps 1 and 2 are built, with dragging cuts and custom elevations from step 4. Step 3, drawing in Archicad, is not.** Where it differs from `PLAN.md`, this file wins: the engine and the
+Written 2026-12-16. **Steps 1, 2 and 4 are built. Step 3, drawing in Archicad, is not.** Where it differs from `PLAN.md`, this file wins: the engine and the
 flow matter, not one particular piece of furniture.
 
 ## Decided by the user
@@ -55,6 +55,7 @@ Checked 2026-12-16 from the command schemas and a read-only look at `test.pln`.
 |---|---|---|
 | Dimension | Dimension favorites (5 in `test`) | Archicad applies the favorite's lines and markers, **not its text size, text pen or frame**. The window therefore has its own text size and pen |
 | Level | The same Dimension favorites, used as height marks; default `Elevation Dimension` | The real Level Dimension tool is **refused in sections and elevations**, so its 3 favorites cannot be offered |
+| Angle | Angle Dimension favorites (1 in `test`) | Works in sections and elevations by its description, not tried live |
 | Label | Label favorites (21 in `test`) | Zone, door and keynote labels are hidden from the list: they mean nothing on furniture |
 | Units | Dimension standards of the project | Set on the saved view, the project setting is not touched |
 

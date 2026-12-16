@@ -20,3 +20,5 @@ Asked / what the API could do / workaround. Copy an entry to the vault's `30 Gap
    shell, also in a section or elevation. The window previews them all. Open for step 3: what to do for the others.
 9. **Level Dimension is refused in sections and elevations.** Workaround: a Dimension with the appearance `Elevation`.
 10. **Dimension favorites do not bring their text size, pen and frame.** Those are sent separately.
+11. **Angle dimensions are static but do work in sections and elevations** (description of `CreateAngleDimensions`, Tapir
+    2.2.0; not tried live). It needs two lines of two points and a point on the arc, which is what `Drawing.angles` holds.

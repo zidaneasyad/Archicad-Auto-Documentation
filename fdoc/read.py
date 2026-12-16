@@ -29,7 +29,7 @@ def parts(ac: Tapir, ids: list[dict]) -> list[dict]:
     """[{guid, id, type, material, faces}]; a face is a list of loops (outline first, then holes) of mm points."""
     names = {a["attributeId"]["guid"]: a["name"]
              for a in ac.call("GetAttributesByType", {"attributeType": "BuildingMaterial"})["attributes"]}
-    out = []
+    out, made_of = [], {}                                     # profile -> parts whose material is inside that profile
     for i in range(0, len(ids), BATCH):
         some = [{"elementId": e["elementId"]} for e in ids[i:i + BATCH]]
         for e, d, g in zip(some, ac.details(some), ac.geometry(some)):
@@ -41,8 +41,17 @@ def parts(ac: Tapir, ids: list[dict]) -> list[dict]:
                     faces.append([[v[k] for k in lp] for lp in loops])
             if faces:
                 m = _find(d.get("details"), "buildingMaterialId") or {}
+                prof = _find(d.get("details"), "profileId") if not m else None
+                if prof:
+                    made_of.setdefault(prof["guid"], []).append(len(out))
                 out.append({"guid": e["elementId"]["guid"], "id": d.get("id", ""), "type": d.get("type", ""),
                             "material": names.get(m.get("guid"), ""), "faces": faces})
+    if made_of:
+        got = ac.call("GetProfiles", {"attributeIds": [{"attributeId": {"guid": g}} for g in made_of]})["profiles"]
+        for who, p in zip(made_of.values(), got):             # several materials in one profile: name them all
+            found = dict.fromkeys(names.get(s["buildingMaterialId"]["attributeId"]["guid"], "") for s in p.get("skins", []))
+            for k in who:
+                out[k]["material"] = " + ".join(n for n in found if n)
     return out
 
 
@@ -53,6 +62,7 @@ def styles(ac: Tapir) -> dict:
     return {
         "dimension": fav("Dimension"),
         "radial": fav("RadialDimension"),
+        "angle": fav("AngleDimension"),
         "label": [n for n in fav("Label") if not any(w in n for w in NOT_FURNITURE_LABEL)],
         "units": [s["name"] for s in ac.call("GetDimensionStandards")["dimensionStandards"]],
         "layer": att("Layer"),

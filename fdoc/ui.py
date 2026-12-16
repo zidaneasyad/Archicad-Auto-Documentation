@@ -23,7 +23,7 @@ CUT = {"#D9E8EC": "#A9CBD4", "#E9E9E9": "#CFCFCF", "#A8A8A8": "#848484", "#F2EEE
 SCALES = ("1:2", "1:5", "1:10", "1:20", "1:25", "1:50")
 TEXTS = read.SAMPLES.parent / "labels"
 SETTINGS = read.SAMPLES.parent / "settings.json"                        # last choices; used again when the project has them
-WANT = {"dimension": ("Dimension",), "radial": ("Rad. Dimension",), "level": ("Elevation Dimension", "Dimension"), "label": ("Label - Text", "Label"),
+WANT = {"dimension": ("Dimension",), "radial": ("Rad. Dimension",), "angle": ("Angle Dimension",), "level": ("Elevation Dimension", "Dimension"), "label": ("Label - Text", "Label"),
         "units": ("Plain Millimeter",), "dim_layer": ("Dimensioning - Detail",), "label_layer": ("Annotation - Label",),
         "layer_combination": ("FDOC - Furniture",), "graphic_override": ("FDOC - Furniture Detail",),
         "mvo": ("05 Sections and Elevations",), "pen_set": ("05 Detailing",)}
@@ -109,7 +109,8 @@ class App:
         return self.widths[text] * self.text_mm()
 
     def _vars(self):
-        self.v = {k: tk.StringVar() for k in (*WANT, "scale", "text", "pen", "around")}
+        self.v = {k: tk.StringVar() for k in (*WANT, "scale", "text", "pen", "around", "round")}
+        self.v["round"].set("1")
         self.v["around"].set("0")
         self.v["scale"].set("1:10")
         self.v["text"].set("2.0")
@@ -123,7 +124,7 @@ class App:
         for k in self.v:
             if k != "scale":                                  # the scale is suggested for every piece
                 self.v[k].trace_add("write", lambda *_: self._remember())
-        for k in ("scale", "text"):
+        for k in ("scale", "text", "round"):
             self.v[k].trace_add("write", lambda *_: self._later(self.refresh, 60))
 
     def _remember(self):
@@ -204,25 +205,31 @@ class App:
             self.pages[n] = tk.Frame(side, bg=C["bg"])
         p = self.pages["Views and style"]
         st = self.card(p, "Style", side="bottom")
-        self.combo(st, "Dimension", "dimension")
-        self.combo(st, "Radius", "radial")
-        self.combo(st, "Level", "level")
-        self.combo(st, "Label", "label")
+        for pair in ((("Dimension", "dimension"), ("Level", "level")), (("Radius", "radial"), ("Angle", "angle")), (("Label", "label"),)):
+            r = tk.Frame(st, bg=C["card"])
+            r.pack(fill="x")
+            for i, (text, key) in enumerate(pair):
+                c = tk.Frame(r, bg=C["card"])
+                c.pack(side="left", fill="x", expand=True, padx=(8 if i else 0, 0))
+                self.combo(c, text, key)
+                self.combos[-1][1].configure(width=10)
         r = tk.Frame(st, bg=C["card"])
         r.pack(fill="x", pady=(8, 0))
-        for text, key, w, kind in (("Text mm", "text", 5, (1.0, 5.0, .25)), ("Pen", "pen", 4, (1, 255, 1)), ("Scale", "scale", 6, None)):
+        for text, key, w, kind in (("Text mm", "text", 4, (1.0, 5.0, .25)), ("Pen", "pen", 3, (1, 255, 1)), ("Scale", "scale", 5, SCALES),
+                                   ("Round to mm", "round", 4, ("1", "0.5", "0.1"))):
             c = tk.Frame(r, bg=C["card"])
-            c.pack(side="left", padx=(0, 12))
+            c.pack(side="left", padx=(0, 10))
             tk.Label(c, text=text, font=self.f["s"], bg=C["card"], fg=C["muted"]).pack(anchor="w")
-            if kind:
+            if not isinstance(kind[0], str):
                 ttk.Spinbox(c, from_=kind[0], to=kind[1], increment=kind[2], textvariable=self.v[key], width=w, font=self.f["b"]).pack()
             else:
-                ttk.Combobox(c, values=SCALES, textvariable=self.v[key], width=w, state="readonly", font=self.f["b"]).pack()
+                ttk.Combobox(c, values=kind, textvariable=self.v[key], width=w, state="readonly", font=self.f["b"]).pack()
         vw = self.card(p, "Views", expand=True)
         add = tk.Frame(vw, bg=C["card"])
         add.pack(side="bottom", fill="x", pady=(8, 0))
         self.button(add, "+ Elevation", lambda: self.start_sketch("elevation"), small=True).pack(side="left")
         self.button(add, "+ Section", lambda: self.start_sketch("section"), small=True).pack(side="left", padx=6)
+        self.button(add, "+ Detail", self.start_detail, small=True).pack(side="left")
         self.button(add, "Turn front", self.turn_front, small=True).pack(side="right")
         self.check(vw, "Show surroundings behind the furniture", self.v["around"], self._around_changed).pack(
             side="bottom", anchor="w", pady=(8, 0))
@@ -381,14 +388,28 @@ class App:
         x, y = self.model.suggest_cut(0), self.model.suggest_cut(1)
         self.views += [View.by_line("Section A", "section", (-m, y), (w + m, y), 1),
                        View.by_line("Section B", "section", (x, -m), (x, d + m), -1)]
-        self.views.append(View("Plan", "plan"))
+        self.views.append(View("Plan", "plan", cut=-self.model.suggest_cut(2)))
         self.picked = self.sketch = None
         self.shown, self.tab = {}, "Top"
+        self._unit_cuts()
         self._label_rows()
         self.v["scale"].set(f"1:{arrange.best_scale(self.model.size)}")
         self._size_line()
         self._view_rows()
         self.refresh()
+
+    def _unit_cuts(self, most=2):
+        """Units beside each other each get a section: shelves and drawers only show when the cut goes through them."""
+        found, m = [], .07 * max(self.model.size[:2])
+        for v in [v for v in self.views if v.name in ("Front", "Section A")]:
+            self.shown[v.key] = g = Shown(self.model, v)
+            found += arrange.stacks(g)
+        for u0, u1, _ in found:
+            have = [v.line[0][0] for v in self.views if v.name.startswith("Section") and v.look[0]]
+            if most and not any(u0 < x < u1 for x in have):
+                x, most = self.model.suggest_cut(0, u0, u1), most - 1
+                names = (f"Section {c}" for c in "CDEFG")
+                self.views.insert(-1, View.by_line(self._free(names), "section", (x, -m), (x, self.model.size[1] + m), -1))
 
     # ---- views ------------------------------------------------------------------------------------------------
     def _view_rows(self):
@@ -406,10 +427,24 @@ class App:
                 self.refresh()
             self.check(r, v.name, on, flip).pack(side="left")
             r.on = on                                         # tkinter forgets a variable nobody holds
-            if v.line:
+            if v.kind == "plan" and not v.parent:             # like a floor plan: cut at a height, empty = seen from above
+                r.h = h = tk.StringVar(value=f"{-v.cut:.0f}" if v.cut is not None else "")
+
+                def cut(*_, v=v, h=h):
+                    try:
+                        v.cut = -float(h.get()) - .013 if h.get().strip() else None
+                    except ValueError:
+                        return                                # still typing
+                    self._later(self.refresh)
+                h.trace_add("write", cut)
+                tk.Entry(r, textvariable=h, width=6, font=self.f["s"], relief="flat", justify="right", bg=C["card"], fg=C["text"],
+                         highlightthickness=1, highlightbackground=C["line"], highlightcolor=C["accent"]).pack(side="right", padx=(0, 6))
+                tk.Label(r, text="cut at height", font=self.f["s"], bg=C["card"], fg=C["muted"]).pack(side="right", padx=4)
+            if v.line or v.parent:
                 if v.name not in ("Section A", "Section B"):
                     self._mini(r, "Delete", lambda v=v: self.remove(v))
-                self._mini(r, "Flip", lambda v=v: self.flip(v))
+                if v.line:
+                    self._mini(r, "Flip", lambda v=v: self.flip(v))
                 v.note = tk.Label(r, font=self.f["s"], bg=C["card"], fg=C["muted"], text=self._cut_note(v))
                 v.note.pack(side="right", padx=6)
 
@@ -424,9 +459,46 @@ class App:
     def start_sketch(self, kind):
         """Draw a new line on the top view: the line first, then the side to look at."""
         if self.model:
-            self.sketch, self.picked = {"kind": kind, "a": None, "view": None, "side": False}, None
             self.show("Top")
+            self.sketch, self.picked = {"kind": kind, "a": None, "view": None, "side": False}, None
+            self._symbols()
             self.cv.focus_set()
+
+    def start_detail(self):
+        """Draw a box on a drawing: that part again, larger, with the small sizes that had no room."""
+        if not self.drawn:
+            return
+        if self.tab not in self.drawn or self._view(self.tab).parent:
+            self.show(next(n for n in self.drawn if not self._view(n).parent))
+        self.sketch, self.picked = {"kind": "detail", "a": None, "view": None, "side": False}, None
+        self.cv.focus_set()
+        self.paint()
+
+    def _view(self, name):
+        return next(v for v in self.views if v.name == name)
+
+    def _on_view(self, e):
+        """Mouse position on a drawing, in mm of that view."""
+        ox, oy, z, g, s = self.paper
+        return (e.x - ox) / z * s + g.u0, (oy - e.y) / z * s + g.v0
+
+    def _detail_done(self, e):
+        k, self.sketch = self.sketch, None
+        a, b = k["a"], self._on_view(e)
+        box = min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])
+        if min(box[2] - box[0], box[3] - box[1]) / self.paper[4] < 3:      # a click, not a box
+            self.paint()
+            return
+        p = self._view(self.tab)
+        v = View(self._free(f"Detail {i}" for i in range(1, 99)), p.kind, p.look, p.cut)
+        v.parent, v.box = p, box
+        self.views.append(v)
+        self._view_rows()
+        self.refresh()
+        if v.name in self.drawn:
+            self.show(v.name)
+        else:
+            self.remove(v)                                    # an empty box
 
     def _stop_sketch(self):
         if self.sketch:
@@ -439,10 +511,11 @@ class App:
         self.refresh()
 
     def remove(self, v):
-        if v in self.views and v.line:
-            self.views.remove(v)
+        if v in self.views and (v.line or v.parent):
+            gone = [v] + [q for q in self.views if q.parent is v]
+            self.views = [q for q in self.views if q not in gone]
             self.picked = None
-            if self.tab == v.name:
+            if self.tab in [q.name for q in gone]:
                 self.tab = "Top"
             self._view_rows()
             self.refresh()
@@ -452,9 +525,26 @@ class App:
         if not self.model:
             return
         old, self.model = self.model, Model(self.parts, self.model.turn + 1, self.around)
+
+        def moved(p):
+            return self.model.local(old.world(p))
+        zero = moved((0, 0))
         for v in self.views:
             if v.line:
-                v.set_line(*(self.model.local(old.world(p)) for p in v.line))
+                v.set_line(*(moved(p) for p in v.line))
+        for v in self.views:                                  # a detail stays on the same spot of the furniture
+            if v.parent and v.kind == "plan":
+                (a, b), (c, d) = moved(v.box[:2]), moved(v.box[2:])
+                v.box = min(a, c), min(b, d), max(a, c), max(b, d)
+            elif v.parent:
+                dx, dy = v.look
+                look = tuple(q - o for q, o in zip(moved(v.look), zero))
+                if not v.parent.line:                         # the same side now has another name
+                    v.parent = next(q for q in self.views if q.kind == "elevation" and not q.line and not q.parent
+                                    and math.dist(q.look, look) < .01)
+                v.look, v.cut = v.parent.look, v.parent.cut
+                u = sorted(v.to_uvw((*moved((x * dy, -x * dx)), 0))[0] for x in (v.box[0], v.box[2]))
+                v.box = u[0], v.box[1], u[1], v.box[3]
         self.shown, self.back = {}, {}
         self._size_line()
         self._view_rows()
@@ -518,7 +608,11 @@ class App:
         scale = int(self.v["scale"].get().split(":")[1])
         labels = [{"text": r["text"].get().strip(), "parts": r["parts"], "inside": r["inside"]} for r in self.rows if r["on"].get()]
         self.drawn, already = {}, set()
-        for v in sorted(self.views, key=lambda v: ("section", "elevation", "plan").index(v.kind)):
+        style = {"text_mm": self.text_mm(), "round": float(self.v["round"].get() or 1)}
+        for v in sorted(self.views, key=lambda v: (bool(v.parent), ("section", "elevation", "plan").index(v.kind))):
+            if v.parent:
+                v.follow()
+                v.scale = arrange.detail_scale(v.box, scale)
             if not v.on:
                 continue
             try:
@@ -531,9 +625,9 @@ class App:
                     self.back[v.key] = Shown(self.model, v, behind=g)
                 except ValueError:
                     self.back[v.key] = None                   # nothing stands behind it in this view
-            self.drawn[v.name] = (g, arrange.arrange(g, scale, labels, {"text_mm": self.text_mm()}, self.wide, already))
+            self.drawn[v.name] = (g, arrange.arrange(g, v.scale or scale, labels, style, self.wide, set() if v.parent else already))
         for v in self.views:
-            if v.line:
+            if v.line or v.parent:
                 v.note.configure(text=self._cut_note(v) if not v.on or v.name in self.drawn else "misses the piece")
         bad = sum(len(d.clashes) for _, d in self.drawn.values())
         out = sum(len(d.left_out) for _, d in self.drawn.values())
@@ -547,6 +641,8 @@ class App:
 
     @staticmethod
     def _cut_note(v):
+        if v.parent:
+            return f"1:{v.scale} of {v.parent.name}" if v.scale else f"of {v.parent.name}"
         (x0, y0), (x1, y1) = v.line
         if v.kind == "section" and abs(y1 - y0) < .5:
             return f"{y0:.0f} mm from the front"
@@ -567,6 +663,8 @@ class App:
             tk.Frame(f, bg=C["accent"] if on else C["card"], height=2).pack(fill="x")
 
     def show(self, name):
+        if self.sketch and name != self.tab:
+            self.sketch = None
         self.tab = name
         self.zoom, self.pan = 1.0, (0.0, 0.0)
         self._tab_row()
@@ -617,6 +715,7 @@ class App:
 
         def pt(x, y):
             return ox + x * z, oy - y * z
+        self.paper = ox, oy, z, g, d.scale
         at = lambda u, v: pt((u - g.u0) / d.scale, (v - g.v0) / d.scale)                                # noqa: E731
         back = self.back.get(g.view.key) if self.v["around"].get() == "1" else None
         if back:                                              # background: pale, and always behind the furniture
@@ -630,6 +729,14 @@ class App:
             self.cv.create_line(*pt(*q.a), *pt(*q.b), fill=C["bad"] if q.bad else ink, width=2 if q.bad else 1)
         for x, y in d.ticks:
             self.cv.create_line(*pt(x - .75, y - .75), *pt(x + .75, y + .75), fill=ink, width=max(1, round(.25 * z)))
+        for a, b in d.axes:                                   # centre line of a tube
+            self.cv.create_line(*pt(*a), *pt(*b), fill=ink, width=1, dash=(10, 3, 2, 3))
+        for v in self.views:
+            if v.parent and v.on and v.parent is g.view:      # where a detail was taken
+                b = v.box
+                self.cv.create_rectangle(*at(b[0], b[3]), *at(b[2], b[1]), outline=C["accent"], width=2, dash=(6, 4))
+                x, y = at(b[2], b[3])
+                self.cv.create_text(x + 4 * self.k, y - 9 * self.k, text=v.name, anchor="w", fill=C["accent"], font=self.f["bb"])
         for (x, y), (dx, dy) in d.arrows:                     # the point touches the arc
             self.cv.create_polygon(*pt(x, y), *pt(x + 1.8 * dx - .4 * dy, y + 1.8 * dy + .4 * dx),
                                    *pt(x + 1.8 * dx + .4 * dy, y + 1.8 * dy - .4 * dx), fill=ink)
@@ -652,6 +759,9 @@ class App:
             if t.bad:
                 b = t.box
                 self.cv.create_rectangle(*pt(b[0], b[3]), *pt(b[2], b[1]), outline=C["bad"])
+        if self.sketch:
+            self.hint.configure(text="Draw a box around the part to enlarge: press and drag.  Esc cancels.")
+            return
         self.hint.configure(text=f"{self.tab}, 1:{d.scale} on paper.  " + ("Problems are shown in red." if d.clashes else "No overlaps.") +
                             "  Scroll to zoom, drag to move, double-click to fit.")
 
@@ -675,7 +785,7 @@ class App:
         cv, k, (ox, oy, z), (w, dp, _) = self.cv, self.k, self.top, self.model.size
         cv.delete("sym")
         for n, u in enumerate(self.views):
-            if u.kind == "plan":
+            if u.kind == "plan" or u.parent:
                 continue
             if u.line:
                 self._line_symbol(u, n)
@@ -685,6 +795,12 @@ class App:
             dx, dy = u.look[0], -u.look[1]                    # looking direction on the screen
             reach = (abs(dx) * w + abs(dy) * dp) * z / 2 + 44 * k
             cx, cy = ox + w * z / 2 - dx * reach, oy - dp * z / 2 - dy * reach
+            ends = [(ox + x * z, oy - y * z) for q in self.views if q.line for x, y in q.line]
+            for step in (0, 1, -1, 2, -2):                    # step aside when a section marker stands there
+                sx, sy = cx + abs(dy) * step * 62 * k, cy + abs(dx) * step * 62 * k
+                if all(abs(sx - x) > 62 * k or abs(sy - y) > 46 * k for x, y in ends):
+                    cx, cy = sx, sy
+                    break
             tip, wing = 15 * k, 11 * k
             cv.create_polygon(cx + dx * tip, cy + dy * tip, cx - dy * wing, cy + dx * wing, cx + dy * wing, cy - dx * wing,
                               fill=col if u.on else C["paper"], outline=col, width=2, tags=tags)
@@ -761,7 +877,9 @@ class App:
             self.paint()
 
     def _hover(self, e):
-        if self.sketch and self.tab not in self.drawn:
+        if self.sketch and self.sketch["kind"] == "detail":
+            self.cv.configure(cursor="crosshair")
+        elif self.sketch and self.tab not in self.drawn:
             self.cv.configure(cursor="crosshair")
             self._sketch_to(e)
         elif self.model and self.tab not in self.drawn:
@@ -790,7 +908,10 @@ class App:
         self.grab = self.drag = None
         if not self.model:
             return
-        if self.tab in self.drawn:
+        if self.sketch and self.sketch["kind"] == "detail":
+            self.sketch["a"] = self._on_view(e)
+            self.sketch["at"] = e.x, e.y
+        elif self.tab in self.drawn:
             self.grab = (e.x - self.pan[0], e.y - self.pan[1])
         elif self.sketch:
             if self.sketch["side"]:
@@ -812,6 +933,10 @@ class App:
         if self.grab:
             self.pan = (e.x - self.grab[0], e.y - self.grab[1])
             self.paint()
+        elif self.sketch and self.sketch["kind"] == "detail":
+            if self.sketch["a"]:
+                self.cv.delete("sketch")
+                self.cv.create_rectangle(*self.sketch["at"], e.x, e.y, outline=C["accent"], width=2, dash=(6, 4), tags="sketch")
         elif self.sketch:
             self._sketch_to(e)
         elif self.drag and self.drag[0].line:
@@ -830,7 +955,10 @@ class App:
 
     def _drop(self, e):
         drag, self.drag, self.grab = self.drag, None, None
-        if self.sketch:
+        if self.sketch and self.sketch["kind"] == "detail":
+            if self.sketch["a"]:
+                self._detail_done(e)
+        elif self.sketch:
             if self.sketch["view"] and not self.sketch["side"]:
                 self.sketch["side"] = True
                 self._sketch_to(e)

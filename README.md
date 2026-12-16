@@ -21,6 +21,7 @@ python scripts/document.py msqm_minibar --restyle  # also rebuild the graphic ov
 | `docs/STYLE.md` | The measured style of the reference sheets |
 | `docs/RULES.md` | Drafting rules: where to cut, what to dimension, how to label |
 | `docs/API_MAP.md` | Which Tapir command does each step, and what is still unproven |
+| `docs/FINDINGS.md` | What live runs showed, and which rule fixed it |
 | `docs/GAPS.md` | Operations that are missing or wrong |
 | `config/test.json` | Layers, view settings, favorites and pilot objects for `test.pln` |
 | `config/msqm_minibar.json` | Cuts, dimension chains and label texts of the minibar |

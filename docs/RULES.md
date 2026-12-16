@@ -46,18 +46,23 @@ Drafts (confidence L) unless marked **[MB]** = used on the MSQM minibar, 2026-12
 | S3 | Cut parts get the heaviest line and their material's fill; what lies beyond is light. |
 
 ## T. Tidy-up rules built into `fdoc/arrange.py`
-Marked **[E]** = checked by `scripts/check_engine.py` on four samples (264 drawings, scales 1:5-1:20, text 2.0 and 3.5 mm).
+Marked **[E]** = checked by `scripts/check_engine.py` on six samples (468 drawings, scales 1:5-1:20, text 2.0 and 3.5 mm).
 | ID | Rule |
 |---|---|
 | T1 | **[E]** Each side has one job: heights left, widths above each body, height marks and leaders right, short texts inside their part. |
-| T2 | An edge is worth a dimension when it runs across at least 18 % of the body; 55 % makes it a main division. |
-| T3 | **[E]** A number needs its own width plus 0.8 mm. If not, the weaker of the two edges is dropped and listed; only the outer gaps may carry their number outside. |
+| T2 | An edge is worth a dimension when it runs across at least 18 % of the body; 55 % makes it a main division. An outline edge counts from 10 %, both sides added up; under 1 % slope counts as level. |
+| T3 | **[E]** A number needs its own width plus 0.8 mm. If not, the weaker of the two edges is dropped and listed; only the outer gaps may carry their number outside, and not on another chain. Slashes, dots and arrows count as occupied space. |
 | T4 | Pieces more than 60 mm apart in height (shelf above cabinet) get their own width chains and height mark. |
 | T5 | **[E]** An extension line starts after the chain before it, so it never runs through that chain's numbers. |
-| T6 | **[E]** Right-hand labels keep the order of the points they refer to, so leaders cannot cross each other. A leader never runs along an edge; crossing a part edge is allowed but avoided. |
-| T7 | Inner sizes already shown in another view are not repeated. Sections are arranged first. |
+| T6 | **[E]** Right-hand labels keep the order of the points they refer to, so leaders cannot cross each other. A leader never runs along an edge; crossing a part edge is allowed but avoided. When it would cross more than four, or has no free line, the label stands beside its part. |
+| T7 | Inner sizes already shown in another view are not repeated. Sections are arranged first. Exception: a view that would keep only overall sizes. |
 | T8 | When rounded parts do not add up to the overall size, the notes say so. |
-| T9 | **[E]** Each different radius is dimensioned once per view, with its count ("4x R51"). Concentric arcs of one corner: only the outer one; the rest goes to the notes. At most six per view. |
+| T9 | **[E]** Each different radius is dimensioned once per view, with its count ("4x R51"). Concentric arcs of one corner: only the outer one; the rest goes to the notes. At most six per view, none smaller than 2 mm on paper. |
 | T10 | Archicad's mesh pieces touch the true circle at their middles, so a radius is measured from the centre to the middle of a piece, not to a corner (that gives 0.4 % too much). Compared with the exact arcs of slabs, shells and walls on four samples, 2026-12-16. |
 | T11 | A drawn line crops the view to its own length. The place where the view stops is not an edge: it gets no dimension, and there is no overall width. |
 | T12 | Surroundings are background: pale, always behind the furniture, clipped at the cut or at the furniture's front. No dimensions or labels, not part of the overlap check; texts over them get a white backing. |
+| T13 | Three or more level edges above each other in part of the width (shelves, drawers) are a unit: own height chain inside it, and a suggested section through it. |
+| T14 | **[E]** Edges less than 0.75 mm apart are one edge with one value in all views: largest flat face, else the exact arc, else the longest edge. Overall sizes run to the outermost surface. |
+| T15 | Round parts up to 80 mm, longer than five times their width, are dimensioned to the centre line. |
+| T16 | Sloping edges longer than 15 % of the view and 12 mm on paper get an angle to the upright or the level. Angles less than 1.5 degrees apart (the two sides of a tapering part) are shown once. |
+| T17 | **[E]** A detail has its own scale, always larger than its view, and may repeat sizes. It follows its view when that is moved or turned. |

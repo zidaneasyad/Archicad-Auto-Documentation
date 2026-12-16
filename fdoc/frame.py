@@ -6,6 +6,7 @@ View coordinates:   u right, v up, w away from the viewer.
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 from collections import defaultdict
 
 INF = float("inf")
@@ -64,9 +65,49 @@ class Model:
             ax = list(zip(*(q for f in faces for lp in f for q in lp)))
             self.parts.append({**{k: p[k] for k in ("guid", "id", "type", "material")}, "faces": faces,
                                "box": [(min(a), max(a)) for a in ax]})
+        self.main = [self._main_edges(k) for k in range(3)]
         self.around = [{"faces": [[[(*self.local(q), q[2]) for q in lp] for lp in f] for f in p["faces"]]}
                        for p in self.around_source]           # what stands nearby: background only, never measured
         self.size = tuple(max(p["box"][i][1] for p in self.parts) - min(p["box"][i][0] for p in self.parts) for i in range(3))
+
+    def _main_edges(self, k, tol=.75):
+        """Edges less than a millimetre apart count as one, with the same value in every view: that of the largest flat
+        face there, else the exact top or side of an arc (the mesh stands slightly outside it), else the longest edge."""
+        w, flat, arc = defaultdict(float), defaultdict(float), defaultdict(float)
+        for p in self.parts:
+            for f in p["faces"]:
+                n = _normal(f[0])
+                if n and abs(n[k]) > .9999:
+                    flat[round(f[0][0][k], 2)] += math.prod(max(q[i] for q in f[0]) - min(q[i] for q in f[0]) for i in range(3) if i != k)
+                n = n if len(f[0]) > 5 else None
+                j = next((j for j in range(3) if n and j != k and abs(n[j]) > .9999), None)
+                for c, r, start, sweep in arcs_in([(q[k], q[3 - j - k]) for q in f[0]]) if j is not None else ():
+                    for s, to in ((1, 0.0), (-1, math.pi)):
+                        if any(abs((start + sweep * i / 16 - to + math.pi) % (2 * math.pi) - math.pi) < .12 for i in range(17)):
+                            arc[round(c[0] + s * r, 2)] += r
+                for lp in f:
+                    for a, b in zip(lp, lp[1:] + lp[:1]):
+                        if abs(a[k] - b[k]) < .02:
+                            w[round(a[k], 2)] += math.dist(a, b)
+        self.firm = getattr(self, "firm", {})
+        self.firm[k] = sorted({*flat, *arc})
+        out = []
+        for x in sorted({*w, *flat, *arc}, key=lambda x: (-flat[x], -arc[x], -w[x])):
+            i = bisect_left(out, x)
+            if all(abs(x - y) > tol for y in out[max(0, i - 1):i + 1]):
+                out.insert(i, x)
+        return out
+
+    def main_edge(self, k, x, tol=.75, end=0):
+        """end -1 or 1: x is the low or high end of something, so the outermost surface there counts."""
+        if end:
+            f = self.firm[k][bisect_left(self.firm[k], x - tol):bisect_left(self.firm[k], x + tol)]
+            if f:
+                return f[0] if end < 0 else f[-1]
+        e = self.main[k]
+        i = bisect_left(e, x)
+        near = min(e[max(0, i - 1):i + 1], key=lambda y: abs(y - x), default=x)
+        return near if abs(near - x) <= tol else x
 
     def world(self, p):
         """Object coordinates on plan -> project coordinates, in mm."""
@@ -89,12 +130,14 @@ class Model:
             score.append((sum(1 for c in g.seen.values() if len(c) > 8), -k))
         return -max(score)[1]
 
-    def suggest_cut(self, axis: int) -> float:
-        """Crosses the most parts, but never runs inside a board that lies parallel to the cut."""
-        size = self.size[axis]
-        best = (-INF, size / 2)
+    def suggest_cut(self, axis: int, lo=None, hi=None) -> float:
+        """Crosses the most parts, but never runs inside a board that lies parallel to the cut. lo, hi: only in this stretch."""
+        if lo is None:
+            lo, hi = min(p["box"][axis][0] for p in self.parts), max(p["box"][axis][1] for p in self.parts)
+        size = hi - lo
+        best = (-INF, lo + size / 2)
         for i in range(4, 57):
-            at = size * i / 60 + 0.013
+            at = lo + size * i / 60 + 0.013
             hit = [p["box"][axis] for p in self.parts if p["box"][axis][0] < at < p["box"][axis][1]]
             flat = sum(1 for a, b in hit if b - a < 45)
             near = sum(1 for p in self.parts for e in p["box"][axis] if abs(e - at) < 3)
@@ -124,7 +167,15 @@ class View:
         v.set_line(a, b, side)
         return v
 
-    line = None
+    line = box = scale = parent = None                        # box and scale: an enlarged detail of the view `parent`
+
+    def follow(self):
+        """A detail shows what its view shows, also after that view was moved or turned round."""
+        p = self.parent
+        if self.look[0] * p.look[0] + self.look[1] * p.look[1] < -.99 and self.kind != "plan":
+            u0, v0, u1, v1 = self.box
+            self.box = (-u1, v0, -u0, v1)
+        self.look, self.cut = p.look, p.cut
 
     def set_line(self, a, b, side=None):
         self.line, self.side = [tuple(a), tuple(b)], side or self.side
@@ -147,7 +198,7 @@ class View:
 
     @property
     def key(self):
-        return self.kind, self.look, self.cut, self.crop
+        return self.kind, self.look, self.cut, self.crop, self.box
 
 
 # ---- helpers ----------------------------------------------------------------------------------------------------
@@ -159,6 +210,19 @@ def _normal(lp):
         n[2] += (x0 - x1) * (y0 + y1)
     k = math.hypot(*n)
     return (n[0] / k, n[1] / k, n[2] / k) if k > 1e-9 else None
+
+
+def _true_radii(face, n):
+    """Radii of a leaning face, measured in its own plane."""
+    if max(len(lp) for lp in face) < 6:
+        return []
+    h = (1, 0, 0) if abs(n[0]) < .8 else (0, 1, 0)
+    d = sum(a * b for a, b in zip(h, n))
+    u = [a - d * b for a, b in zip(h, n)]
+    L = math.hypot(*u)
+    u = [a / L for a in u]
+    w = (n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0])
+    return [r for lp in face for _, r, _, _ in arcs_in([(sum(a * b for a, b in zip(q, u)), sum(a * b for a, b in zip(q, w))) for q in lp])]
 
 
 def bridge(loops):
@@ -321,7 +385,8 @@ class Shown:
     def __init__(self, model: Model, view: View, cells: int = 360, behind: "Shown | None" = None, margin: float = 400):
         """behind = the view of the object itself: then this is its surroundings, from the same cut or from its front on."""
         self.view, w0, parts, crop = view, view.cut, model.parts, view.crop or (-INF, INF)
-        self.window = (crop[0], -INF, crop[1], INF)
+        self.window = view.box or (crop[0], -INF, crop[1], INF)
+        self.model = model
         if behind:
             b, parts = behind, model.around
             w0 = b.near - 1 if w0 is None else w0
@@ -338,8 +403,12 @@ class Shown:
             faces = [(i, [c for c in (_clip(lp, 2, w0) for lp in f) if len(c) > 2]) for i, f in faces]
         else:
             caps = {}
-        us = [q[0] for _, f in faces for lp in f for q in lp]
-        self.open = (bool(us) and min(us) < self.window[0] - .5, bool(us) and max(us) > self.window[2] + .5)    # cropped left, right
+        self.tubes = [] if behind else self._tubes(parts, faces)
+        self.open = [(False, False), (False, False)]          # per direction: cropped at the low end, at the high end
+        for k in (0, 1):
+            x = [q[k] for _, f in faces for lp in f for q in lp]
+            if x:
+                self.open[k] = min(x) < self.window[k] - .5, max(x) > self.window[k + 2] + .5
         faces = [(i, f) for i, f in ((i, self._in_window(f)) for i, f in faces) if f]
         pts = [q for _, f in faces for lp in f for q in lp]
         if not pts:
@@ -373,12 +442,90 @@ class Shown:
         self.fills = [(i, bridge(lp), c) for _, i, lp, c in fills]
         self.cut_lines, self.doubled = merge(cut)
         lines, n = merge(self._edges(faces, normals, w0))
-        self.lines, self.doubled = lines, self.doubled + n
+        self.lines, self.doubled = self._no_crumbs(lines), self.doubled + n
         self.seen = defaultdict(list)                        # part -> visible cells
         for c, i in enumerate(self.owner):
             if i >= 0:
                 self.seen[i].append(c)
-        self.arcs = [] if behind else self._arcs(faces, normals, caps)
+        self.arcs, self.leaning = [], []
+        if not behind:
+            self.arcs = self._arcs(faces, normals, caps)
+            self.leaning = sorted({round(r) for k, (i, f) in enumerate(faces) if normals[k] and .25 < abs(normals[k][2]) < .9995
+                                   and len(self.seen.get(i, ())) > 12 for r in _true_radii(f, normals[k])})
+
+    def exact(self, axis, x, end=0):
+        """The main edge at x, so one edge has one value in every view."""
+        dx, dy = self.view.look
+        if self.view.kind == "plan":
+            return self.model.main_edge(axis, x, end=end)
+        if axis:
+            return self.model.main_edge(2, x, end=end)
+        if abs(dx) < 1e-6:
+            return dy * self.model.main_edge(0, x * dy, end=end * dy)
+        if abs(dy) < 1e-6:
+            return -dx * self.model.main_edge(1, -x * dx, end=-end * dx)
+        return x                                              # looked at from an angle: no edge list for that direction
+
+    def _tubes(self, parts, faces):
+        """Slim round parts seen from the side, dimensioned to their centre: [(part, axis across, low, high, from, to)]."""
+        out = []
+        for i in sorted({i for i, f in faces if f}):          # what the cut left over
+            q = [self.view.to_uvw(q) for f in parts[i]["faces"] for lp in f for q in lp]
+            b = [(min(c), max(c)) for c in zip(*q)]
+            d = [hi - lo for lo, hi in b]
+            for k in (0, 1):
+                if 0 < d[k] <= 80 and abs(d[k] - d[2]) < 1 and d[1 - k] > 5 * d[k]:
+                    c, w = sum(b[k]) / 2, sum(b[2]) / 2
+                    if max(math.hypot(p[k] - c, p[2] - w) for p in q) < .56 * d[k]:       # a square bar reaches .71
+                        out.append((i, k, *b[k], *b[1 - k]))
+        return out
+
+    def _no_crumbs(self, lines):
+        """Leftovers of the hidden-line grid: short bits that end nowhere, or lie on a longer line. Real small edges, such as
+        the pieces of a curve, join another edge exactly at their ends."""
+        near, short = .7 * self.cell, 5 * self.cell
+        lines = [e for e in lines if math.dist(*e) > .05]
+
+        def beside(p, e):
+            (x0, y0), (x1, y1) = e
+            if not (min(x0, x1) - near <= p[0] <= max(x0, x1) + near and min(y0, y1) - near <= p[1] <= max(y0, y1) + near):
+                return False
+            return abs((x1 - x0) * (p[1] - y0) - (y1 - y0) * (p[0] - x0)) / (math.dist(*e) or 1) <= near
+        while True:
+            every, ends = lines + self.cut_lines, defaultdict(int)
+            for e in every:
+                for p in e:
+                    ends[round(p[0]), round(p[1])] += 1
+            drop = set()
+            for e in lines:
+                if math.dist(*e) >= short:
+                    continue
+                joined = [sum(ends.get((round(p[0]) + a, round(p[1]) + b), 0) for a in (-1, 0, 1) for b in (-1, 0, 1)) > 1 + (math.dist(*e) < 2)
+                          for p in e]
+                if all(joined):
+                    continue
+                touch = [[o for o in every if o is not e and beside(p, o)] for p in e]
+                if not all(touch) or (not any(joined) and any(o in touch[1] and math.dist(*o) > 3 * math.dist(*e) for o in touch[0])):
+                    drop.add(id(e))
+                elif all(math.dist(*o) < short for t in touch for o in t) and len({id(o) for t in touch for o in t}) < 3:
+                    drop.add(id(e))                           # two or three bits that only touch each other
+            if not drop:
+                break
+            lines = [e for e in lines if id(e) not in drop]
+        small = [e for e in lines if math.dist(*e) < short]   # groups of bits, thinner than a grid cell together
+        big = [e for e in lines + self.cut_lines if math.dist(*e) >= short]
+        groups = []
+        for e in small:
+            mine = [g for g in groups if any(beside(p, o) for p in e for o in g) or any(beside(p, e) for o in g for p in o)]
+            groups = [g for g in groups if all(g is not m for m in mine)] + [[e] + [o for g in mine for o in g]]
+        drop = set()
+        for g in groups:
+            pts = [p for e in g for p in e]
+            w, h = sorted(max(p[k] for p in pts) - min(p[k] for p in pts) for k in (0, 1))
+            if w < self.cell and h < short and not any(math.dist(p, q) < .3 for p in pts for e in big for q in e):
+                if not any(beside(p, e) for p in pts for e in big) or any(all(beside(p, e) for p in pts) for e in big):
+                    drop |= {id(e) for e in g}
+        return [e for e in lines if id(e) not in drop]
 
     def _in_window(self, loops):
         for k, at, sign in ((0, self.window[0], 1), (0, self.window[2], -1), (1, self.window[1], 1), (1, self.window[3], -1)):

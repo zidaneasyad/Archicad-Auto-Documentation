@@ -12,6 +12,9 @@ CHAIN_FIRST, CHAIN_STEP = 8.0, 6.5        # distance from the object to the firs
 GAP = 0.8                                 # smallest free space around a dimension text
 LEVEL_ZONE, LEADER_RUN = 14.0, 6.0        # right of the object: height marks, then the slanted part of the leaders
 MAIN, PART = 0.55, 0.18                   # an edge counts when it runs across this share of the object
+OUTLINE = 0.10                            # an edge of the silhouette counts sooner: nothing else shows that size
+TICK, DOT, ARROW = 0.75, 0.5, 1.8         # half a slash, a label dot, a radius arrow
+RADIUS = 2.0                              # a smaller arc is shorter than its own arrow
 
 
 @dataclass
@@ -52,6 +55,8 @@ class Drawing:
     clashes: list = field(default_factory=list)
     chains: list = field(default_factory=list)     # for step 6: (direction, offset, positions in mm)
     arrows: list = field(default_factory=list)     # tip and direction of each radius arrow
+    axes: list = field(default_factory=list)       # centre lines of tubes
+    angles: list = field(default_factory=list)     # for step 6: (corner, two directions in degrees, radius, text)
     radii: list = field(default_factory=list)      # for step 6: (part, centre and radius in mm, text)
 
     @property
@@ -59,6 +64,12 @@ class Drawing:
         b = [t.box for t in self.texts] + [(*map(min, zip(i.a, i.b)), *map(max, zip(i.a, i.b))) for i in self.lines]
         b.append((0, 0, *self.size))
         return min(q[0] for q in b), min(q[1] for q in b), max(q[2] for q in b), max(q[3] for q in b)
+
+
+def number(x, style):
+    """Rounded the way the user chose: whole, half or tenth of a millimetre."""
+    step = style.get("round", 1)
+    return f"{math.floor(x / step + .5 + 1e-6) * step:.1f}".removesuffix(".0")
 
 
 # ---- small geometry ---------------------------------------------------------------------------------------------
@@ -118,29 +129,64 @@ def _bodies(shown, gap=60):
 
 
 def _positions(shown, axis, body):
-    """Where the long visible edges of a body are: [(position mm, share of the body they run across)]."""
+    """Where the edges of a body are: [(position mm, share of the body they run across)]."""
     lo, hi = body[axis], body[axis + 2]
-    across = body[3 - axis] - body[1 - axis] or 1
-    hit = sorted((a[axis], math.dist(a, b)) for a, b in shown.lines + shown.cut_lines
-                 if abs(a[axis] - b[axis]) < .5 and body[1] - 1 < a[1] < body[3] + 1)
-    out = []
-    for at, length in hit:
-        if out and at - out[-1][0] < 1.0:
-            out[-1][1] += length
+    across, o = body[3 - axis] - body[1 - axis] or 1, 1.3 * shown.cell
+    hit = []
+    for a, b in shown.lines + shown.cut_lines:
+        step, L = abs(a[axis] - b[axis]), math.dist(a, b)
+        if (step < .5 or (step < 2.5 and step < .01 * L)) and body[1] - 1 < a[1] < body[3] + 1:      # nearly level counts as level
+            x, m = max(a[axis], b[axis]) if step >= .5 else a[axis], (a[1 - axis] + b[1 - axis]) / 2
+            free = any(math.isinf(shown.at(*((x + q, m) if axis == 0 else (m, x + q)))) for q in (o, -o))
+            hit.append((shown.exact(axis, x), *sorted((a[1 - axis], b[1 - axis])), free))
+    groups = []
+    for h in sorted(hit):
+        if groups and h[0] - groups[-1][0][0] < 1.0:
+            groups[-1].append(h)
         else:
-            out.append([at, length])
-    out = [(at, length / across) for at, length in out if at - lo > 1 and hi - at > 1]
-    cut = [axis == 0 and o and abs(e - s) < 1 for o, e, s in zip(shown.open, (lo, hi), (shown.u0, shown.u1))]
-    return [(lo, 9.0)] * (not cut[0]) + out + [(hi, 9.0)] * (not cut[1])          # where the view stops is no edge
+            groups.append([h])
+    out = []
+    for g in groups:
+        at, length, end = max(g, key=lambda h: h[2] - h[1])[0], 0.0, -math.inf
+        for _, p, q, _ in sorted(g, key=lambda h: h[1]):      # edges behind each other count once
+            length += max(0, q - max(p, end))
+            end = max(end, q)
+        for c in shown.arcs:                                  # a rounded corner still belongs to its edge
+            for s in (1, -1):
+                if abs(c["centre"][axis] + s * c["r"] - at) < 1:
+                    to = (0 if s > 0 else math.pi) if axis == 0 else s * math.pi / 2
+                    if any(abs((t - to + math.pi) % (2 * math.pi) - math.pi) < .45 for t in c["angles"]):
+                        length += c["r"]
+        share = min(length / across, 1.0)
+        if share < PART and any(h[3] for h in g) and length >= OUTLINE * across:
+            share = PART
+        out.append((at, share))
+    for c in shown.arcs:                                      # a wide bend: where the straight part ends
+        if c["r"] >= max(60, .08 * max(body[2] - body[0], body[3] - body[1])):
+            for s in (1, -1):
+                to = s * math.pi / 2 if axis == 0 else (0 if s > 0 else math.pi)
+                if min(abs((t - to + math.pi) % (2 * math.pi) - math.pi) for t in (c["angles"][0], c["angles"][-1])) < .3:
+                    out.append((c["centre"][axis], PART))
+    for _, k, p, q, f, t in shown.tubes:
+        if k == axis and min(abs(p - lo), abs(q - hi)) > 1 and (t - f) / across >= PART:
+            rest = [e for e in out if not p - .6 < e[0] < q + .6 or e[1] > (t - f) / across + .15]
+            if len(rest) < len(out):
+                out = rest + [((p + q) / 2, (t - f) / across)]
+    ends = [shown.exact(axis, lo, -1), shown.exact(axis, hi, 1)]
+    out = sorted((at, share) for at, share in out if at - lo > 1 and hi - at > 1)
+    out = [e for i, e in enumerate(out) if not i or e[0] - out[i - 1][0] > .5]
+    at0, at1 = ((shown.u0, shown.u1), (shown.v0, shown.v1))[axis]
+    cut = shown.open[axis][0] and abs(lo - at0) < 1, shown.open[axis][1] and abs(hi - at1) < 1
+    return [(ends[0], 9.0)] * (not cut[0]) + out + [(ends[1], 9.0)] * (not cut[1])      # where the view stops is no edge
 
 
-def _thin(pos, s, wide, limit=8):
+def _thin(pos, s, wide, style, limit=8):
     """Remove the weakest positions until every number has room. The outer gaps may carry their number outside."""
     pos, gone = list(pos), []
     while len(pos) > 2:
         bad = []
         for i, (a, b) in enumerate(zip(pos, pos[1:])):
-            gap, need = (b[0] - a[0]) * s, wide(f"{b[0] - a[0]:.0f}") + GAP
+            gap, need = (b[0] - a[0]) * s, wide(number(b[0] - a[0], style)) + GAP
             if gap < need and not (i in (0, len(pos) - 2) and gap > 1.2):
                 bad.append((gap - need, i))
         if not bad:
@@ -155,19 +201,19 @@ def _thin(pos, s, wide, limit=8):
     return pos, gone
 
 
-def _tiers(d, shown, axis, body, s, wide, already):
+def _tiers(d, shown, axis, body, s, wide, style, already):
     """Up to three chains for one direction: parts, main divisions, overall. Repeats are dropped."""
-    every = _positions(shown, axis, body)
+    what, every = ("width", "height")[axis], _positions(shown, axis, body)
     if len(every) < 2:
-        d.left_out.append("widths: the line is too short to show two edges")
+        d.left_out.append(f"{what}s: the view is too small to show two edges")
         return []
-    parts, gone = _thin([p for p in every if p[1] >= PART], s, wide)
+    parts, gone = _thin([p for p in every if p[1] >= PART], s, wide, style)
     if len(parts) < 2:
         return []
     small = sorted({round(g) for g, _ in gone})
     if small:
-        d.left_out.append(f"{len(gone)} {('width', 'height')[axis]} position(s): too close together for text at 1:{d.scale} "
-                          f"(gaps of {', '.join(map(str, small[:6]))} mm)")
+        d.left_out.append(f"{len(gone)} {what} position(s): too close together for text at 1:{d.scale} "
+                          f"(gaps of {', '.join(map(str, small[:6]))} mm); a detail can show them")
     kept = []
     for k, t in enumerate([parts, [p for p in parts if p[1] >= MAIN]]):
         sig = (axis, tuple(round(b[0] - a[0]) for a, b in zip(t, t[1:])))
@@ -175,48 +221,130 @@ def _tiers(d, shown, axis, body, s, wide, already):
             continue                                          # only the overall size, another view, or the chain before
         already.add(sig)
         kept.append(t)
-        total, shown_sum = round(t[-1][0] - t[0][0]), sum(sig[1])
-        if total != shown_sum:
-            d.left_out.append(f"rounding: the {('width', 'height')[axis]} parts add up to {shown_sum}, the overall size is {total}")
-    if axis == 0 and any(shown.open):
-        d.left_out.append("cropped by the length of its line: no overall width")
+        total, added = (float(number(x, style)) for x in (t[-1][0] - t[0][0], sum(float(number(b[0] - a[0], style)) for a, b in zip(t, t[1:]))))
+        if abs(total - added) > .01:
+            d.left_out.append(f"rounding: the {what} parts add up to {added:g}, the overall size is {total:g}; a finer rounding can solve it")
+    if any(shown.open[axis]):
+        d.left_out.append(f"cropped view: no overall {what}")
         return kept or [[parts[0], parts[-1]]]
     return kept + [[parts[0], parts[-1]]]
 
 
 def _chain_set(d, tiers, axis, origin, base, way, style, wide):
     """Draw chains one after the other, away from `base` in the direction `way` (+1 or -1)."""
-    s, th = 1 / d.scale, style["text_mm"]
+    s = 1 / d.scale
     pt = (lambda q, off: (base + way * off, q)) if axis else (lambda q, off: (q, base + way * off))    # noqa: E731
     for k, t in enumerate(tiers):
-        off = CHAIN_FIRST + CHAIN_STEP * k
-        p = [(q[0] - origin) * s for q in t]
-        d.lines.append(Line(pt(p[0], off), pt(p[-1], off), "chain"))
-        d.chains.append(("v" if axis else "h", base + way * off, [q[0] for q in t]))
+        off, t = CHAIN_FIRST + CHAIN_STEP * k, list(t)
+        while len(t) > 2:                                     # an outer number beside the chain must not land on another chain
+            hit = [q for q in _chain(t, axis, origin, base + way * off, s, style, wide)[2]
+                   if any(_hits(q.box, i.a, i.b) for i in d.lines) or any(_overlap(q.box, i.box) for i in d.texts)]
+            if not hit:
+                break
+            j = min((1, len(t) - 2), key=lambda j: abs(pt((t[0 if j == 1 else -1][0] - origin) * s, off)[axis] - (hit[0].x, hit[0].y)[axis]))
+            d.left_out.append(f"{('width', 'height')[axis]} {number(min(t[j][0] - t[j - 1][0], t[j + 1][0] - t[j][0]), style)}: no room for its number")
+            del t[j]
+        if len(t) == 2 and k + 1 < len(tiers):
+            continue                                          # that is the overall size, which follows anyway
         start = off - CHAIN_STEP + 1.2 if k else 2.0          # the extension line starts after the chain before it
-        for q in p:
-            d.ticks.append(pt(q, off))
-            d.lines.append(Line(pt(q, start), pt(q, off + 1.2), "extension"))
-        for i, (a, b) in enumerate(zip(t, t[1:])):
-            num = f"{b[0] - a[0]:.0f}"
-            w, mid = wide(num), (p[i] + p[i + 1]) / 2
-            if p[i + 1] - p[i] < w + GAP:                     # too tight: outside the chain
-                mid = p[i] - w / 2 - .9 if i == 0 else p[i + 1] + w / 2 + .9
-            x, y = pt(mid, off)
-            lift = th / 2 + .6                                # text stands above its line; left of it on height chains
-            d.texts.append(Text(x - lift if axis else x, y if axis else y + lift, num, "dimension", w, th, upright=bool(axis)))
+        for q in t:
+            y = (q[0] - origin) * s
+            d.lines.append(Line(pt(y, start), pt(y, off + 1.2), "extension"))
+        _add(d, *_chain(t, axis, origin, base + way * off, s, style, wide))
+        d.chains.append(("v" if axis else "h", base + way * off, [q[0] for q in t]))
+
+
+def _chain(t, axis, origin, at, s, style, wide):
+    """One dimension line: (lines, slashes, texts)."""
+    pt = (lambda q: (at, q)) if axis else (lambda q: (q, at))                                           # noqa: E731
+    p, th, texts = [(q[0] - origin) * s for q in t], style["text_mm"], []
+    lift = th / 2 + TICK + .15                                # text stands clear of the slashes; left of the line on height chains
+    for i, (a, b) in enumerate(zip(t, t[1:])):
+        num = number(b[0] - a[0], style)
+        w, mid = wide(num), (p[i] + p[i + 1]) / 2
+        if p[i + 1] - p[i] < w + GAP - 1e-6:                  # too tight: outside the chain
+            mid = p[i] - w / 2 - .9 if i == 0 else p[i + 1] + w / 2 + .9
+        x, y = pt(mid)
+        texts.append(Text(x - lift if axis else x, y if axis else y + lift, num, "dimension", w, th, upright=bool(axis)))
+    return [Line(pt(p[0]), pt(p[-1]), "chain")], [pt(q) for q in p], texts
+
+
+def _add(d, lines, ticks, texts):
+    d.lines += lines
+    d.ticks += ticks
+    d.texts += texts
+
+
+def stacks(shown, least=3, apart=60):
+    """Short level edges above each other, such as the shelves of one unit beside others: [(u0, u1, [(height, length)])]."""
+    W, groups = shown.u1 - shown.u0, []
+    for a, b in shown.lines + shown.cut_lines:
+        L, m = abs(a[0] - b[0]), (a[0] + b[0]) / 2
+        if abs(a[1] - b[1]) < .5 and 100 <= L <= MAIN * W:
+            g = next((g for g in groups if abs(g["m"] - m) < 5 and abs(g["L"] - L) < .3 * g["L"]), None)
+            if not g:
+                groups.append(g := {"m": m, "L": L, "v": []})
+            g["L"] = max(g["L"], L)
+            g["v"].append((shown.exact(1, a[1]), L))
+    out = []
+    for g in groups:
+        v, steps = sorted(g["v"]), []
+        for at, _ in v:
+            if not steps or at - steps[-1] >= apart:
+                steps.append(at)
+        if len(steps) >= least:
+            out.append((g["m"] - g["L"] / 2, g["m"] + g["L"] / 2, v))
+    return sorted(out, key=lambda g: -len(g[2]))
+
+
+def _stacks(d, shown, style, wide, ink, already):
+    """Heights inside such a unit, on a chain that stands in the unit itself."""
+    s = 1 / d.scale
+    known = [x for way, _, at in d.chains if way == "v" for x in at]
+    for u0, u1, v in stacks(shown)[:3]:
+        pos = []
+        for at, L in v:
+            if pos and at - pos[-1][0] < 1:
+                pos[-1] = (pos[-1][0], max(pos[-1][1], L))
+            else:
+                pos.append((at, L))
+        if sum(all(abs(at - k) > 1 for k in known) for at, _ in pos) < 2:
+            continue
+        t, _ = _thin([(pos[0][0], 1e9), *pos[1:-1], (pos[-1][0], 1e9)], s, wide, style, limit=12)
+        sig = ("unit", tuple(round(b[0] - a[0]) for a, b in zip(t, t[1:])))
+        if len(t) < 3 or sig in already:
+            continue
+        for f in (.2, .8, .35, .65, .5, .12, .88):
+            x = (u0 + f * (u1 - u0) - shown.u0) * s
+            lines, ticks, texts = _chain(t, 1, shown.v0, x, s, style, wide)
+            q = lines[0]
+            if not any(_on_top(q.a, q.b, *e) for e in ink) and not any(
+                    any(_hits(b.box, *e) for e in ink) or any(_overlap(b.box, o.box) for o in d.texts)
+                    or any(_hits(b.box, o.a, o.b) for o in d.lines) for b in texts):
+                _add(d, lines, ticks, texts)
+                d.chains.append(("v", x, [p[0] for p in t]))
+                already.add(sig)
+                break
+        else:
+            d.left_out.append(f"heights of the unit {number(u1 - u0, style)} wide: no free place for a chain inside it")
 
 
 def _chains(d, shown, style, wide, already):
     s, th, bodies = 1 / d.scale, style["text_mm"], _bodies(shown)
     whole = (shown.u0, shown.v0, shown.u1, shown.v1)
-    _chain_set(d, _tiers(d, shown, 1, whole, s, wide, already), 1, shown.v0, 0.0, -1, style, wide)
-    for i, b in enumerate(bodies):                            # widths: above each body, below when there is no room
-        tiers = _tiers(d, shown, 0, b, s, wide, already)
+    note = len(d.left_out)
+    up = _tiers(d, shown, 1, whole, s, wide, style, already)
+    across = [_tiers(d, shown, 0, b, s, wide, style, already) for b in bodies]
+    if all(len(t) == 1 and len(t[0]) == 2 for t in [up, *across]):       # only overall sizes left: better to repeat than to say nothing
+        del d.left_out[note:]
+        up = _tiers(d, shown, 1, whole, s, wide, style, set())
+        across = [_tiers(d, shown, 0, b, s, wide, style, set()) for b in bodies]
+    _chain_set(d, up, 1, shown.v0, 0.0, -1, style, wide)
+    for i, (b, tiers) in enumerate(zip(bodies, across)):      # widths: above each body, below when there is no room
         if not tiers:
             continue
         room = (bodies[i + 1][1] - b[3]) * s if i + 1 < len(bodies) else math.inf
-        fits = [t for t in (tiers, tiers[-1:]) if CHAIN_FIRST + CHAIN_STEP * (len(t) - 1) + th + 1.6 < room]
+        fits = [t for t in (tiers, tiers[-1:]) if CHAIN_FIRST + CHAIN_STEP * (len(t) - 1) + th + 1.9 < room]
         if fits and (len(fits[0]) == len(tiers) or i):
             if len(fits[0]) < len(tiers):
                 d.left_out.append("inner widths of a body: no room between it and the body above")
@@ -228,13 +356,72 @@ def _chains(d, shown, style, wide, already):
 
 
 def _levels(d, shown, style, wide):
-    """A height mark on top of every separate body: the worktop, and the shelf above it."""
-    W, th = d.size[0], style["text_mm"]
+    """A height mark on top of every separate body, and one at the bottom when that is not at zero."""
+    W, th, at = d.size[0], style["text_mm"], []
     for b in _bodies(shown):
-        y = (b[3] - shown.v0) / d.scale
+        if not (shown.open[1][1] and abs(b[3] - shown.v1) < 1):
+            at.append(shown.exact(1, b[3], 1))
+    base = shown.exact(1, shown.v0, -1)
+    if abs(base) > 1 and not shown.open[1][0] and all(abs(x - base) / d.scale > th + 4 for x in at):
+        at.append(base)
+    for z in at:
+        y, t = (z - shown.v0) / d.scale, number(z, style)
         d.lines.append(Line((W + 1.5, y), (W + 9.5, y), "level"))
         d.levels.append((W + 5.5, y))
-        d.texts.append(Text(W + 5.5, y + 2.2 + th / 2 + .5, f"{b[3]:.0f}", "level", wide(f"{b[3]:.0f}"), th))
+        d.texts.append(Text(W + max(5.5, 1.5 + wide(t) / 2), y + 2.2 + th / 2 + .5, t, "level", wide(t), th))
+
+
+# ---- angles -----------------------------------------------------------------------------------------------------
+def _clear(d, box, lines, ink, pad=.4):
+    """Is there room for a text and the lines that come with it? Lines may cross part edges, but nothing else."""
+    b = (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad)
+    ticks = [(x - r, y - r, x + r, y + r) for q, r in ((d.ticks, TICK), (d.dots, DOT)) for x, y in q]
+    return not (any(_overlap(b, q.box) for q in d.texts) or any(_overlap(b, q) for q in ticks)
+                or any(_hits(b, q.a, q.b) for q in d.lines) or any(_hits(b, *e) for e in ink)
+                or any(_hits(q.box, *e) for q in d.texts for e in lines)
+                or any(_cross(*e, q.a, q.b) or _on_top(*e, q.a, q.b) for q in d.lines for e in lines)
+                or any(math.dist(p, q) < ARROW + .5 for p, _ in d.arrows for e in lines for q in e))
+
+
+def _angles(d, shown, style, wide, ink, limit=4):
+    """Long sloping edges: the angle to the upright or the level, whichever is nearer. Each angle once."""
+    s, th, big = 1 / d.scale, style["text_mm"], max(shown.u1 - shown.u0, shown.v1 - shown.v0)
+    long, by = max(.15 * big, 12 * d.scale), {}
+    for a, b in shown.lines + shown.cut_lines:
+        L = math.dist(a, b)
+        t = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])) % 90
+        off = min(t, 90 - t)
+        if L >= long and off > .6:                            # the two sides of a tapering part share one angle
+            by.setdefault(next((k for k in by if abs(k - off) < 1.5), off), []).append((L, a, b))
+    done = 0
+    for off, edges in sorted(by.items(), key=lambda q: -max(e[0] for e in q[1])):
+        text, best = f"{off:.0f}\u00b0" if off >= 1 else f"{off:.1f}\u00b0", None
+        w = wide(text)
+        for L, a, b in sorted(edges, reverse=True)[:4] if done < limit else []:
+            a, b = (tuple((x - y) * s for x, y in zip(q, (shown.u0, shown.v0))) for q in (a, b))
+            for p, q in ((a, b), (b, a)):
+                e = math.atan2(q[1] - p[1], q[0] - p[0])
+                r = round(e / (math.pi / 2)) * math.pi / 2
+                for R in (9, 12, 16, 21, 27, 34):
+                    if R > L * s * .95:
+                        break
+                    ray = (p, (p[0] + (R + 1.5) * math.cos(r), p[1] + (R + 1.5) * math.sin(r)))
+                    arc = [(p[0] + R * math.cos(r + (e - r) * k / 8), p[1] + R * math.sin(r + (e - r) * k / 8)) for k in range(9)]
+                    m = (e + r) / 2
+                    out = R + .7 + w / 2 * abs(math.cos(m)) + th / 2 * abs(math.sin(m))
+                    t = Text(p[0] + out * math.cos(m), p[1] + out * math.sin(m), text, "angle", w, th)
+                    lines = [ray, *zip(arc, arc[1:])]
+                    if _clear(d, t.box, lines, ink, .25) and not any(_on_top(*ray, *i) for i in ink):
+                        c = R * .1 + sum(_cross(*ray, *i) for i in ink)
+                        if best is None or c < best[0]:
+                            best = c, t, lines, (p, math.degrees(r), math.degrees(e), R, text)
+        if best:
+            done += 1
+            d.texts.append(best[1])
+            d.lines += [Line(*q, "angle") for q in best[2]]
+            d.angles.append(best[3])
+        else:
+            d.left_out.append(f"sloping edge, {text} off: no free place for its angle" if done < limit else f"sloping edge, {text} off: more than {limit} angles")
 
 
 # ---- radii ------------------------------------------------------------------------------------------------------
@@ -251,9 +438,11 @@ def _radii(d, shown, style, wide, ink, limit=6):
             by.setdefault(str(int(a['r'] + .505)), []).append(a)
     if inner - set(by):
         d.left_out.append(f"inner radius {', '.join(sorted(inner - set(by), key=float))}: same corner as a larger one")
-    small = sorted((k for k in by if float(k) * s < .8), key=float)
+    small = sorted((k for k in by if float(k) * s < RADIUS), key=float)
     if small:
         d.left_out.append(f"radius {', '.join(small[:8])}: too small to point at on 1:{d.scale}")
+    if shown.leaning:
+        d.left_out.append(f"radius {', '.join(map(str, shown.leaning[:6]))}: on a leaning face, not its true shape in this view")
     order = sorted((k for k in by if k not in small), key=lambda k: (-len(by[k]), -float(k)))
     if order[limit:]:
         d.left_out.append(f"radius {', '.join(order[limit:][:8])}: more than {limit} different radii in one view")
@@ -271,9 +460,7 @@ def _radii(d, shown, style, wide, ink, limit=6):
             box = Text(end[0] + math.copysign(w / 2 + .6, way * x), end[1], text, "radius", w, th)
             b = box.box
             pad = (b[0] - .4, b[1] - .4, b[2] + .4, b[3] + .4)
-            if b[2] > W + LEVEL_ZONE - .5 or any(_overlap(pad, q.box) or _hits(q.box, tip, end) for q in d.texts):
-                continue
-            if any(_hits(pad, q.a, q.b) or _cross(tip, end, q.a, q.b) or _on_top(tip, end, q.a, q.b) for q in d.lines):
+            if b[2] > W + LEVEL_ZONE - .5 or not _clear(d, b, [(tip, end)], ()):
                 continue
             x0, y0, x1, y1 = min(tip[0], pad[0]), min(tip[1], pad[1]), max(tip[0], pad[2]), max(tip[1], pad[3])
             near = [e for e in ink if min(e[0][0], e[1][0]) < x1 and max(e[0][0], e[1][0]) > x0
@@ -330,7 +517,7 @@ def _ink(d, shown):
     return [(f(a), f(b)) for a, b in shown.lines + shown.cut_lines]
 
 
-def _anchors(d, shown, parts, n=40):
+def _anchors(d, shown, parts, n=40, spread=False):
     """Points well inside the visible area of these parts, the ones nearest to the right-hand side first."""
     cell, mine = shown.cell / d.scale, set(parts)
     r = max(1, int(0.5 / cell))
@@ -344,6 +531,8 @@ def _anchors(d, shown, parts, n=40):
                 good.append(((x + .5) * cell, (y + .5) * cell))
     if not good:
         return []
+    if spread:
+        return good[::max(1, len(good) // n)]
     right = max(g[0] for g in good)
     mid = sum(g[1] for g in good) / len(good)
     good.sort(key=lambda g: (round((right - g[0]) / 3), abs(g[1] - mid)))
@@ -362,25 +551,36 @@ def _labels(d, shown, labels, style, wide, ink):
             continue
         pts = _anchors(d, shown, ids)
         if pts:
-            outside.append([pts, _sized(wrap(text), "label", style, wide)])
+            outside.append([ids, pts, _sized(wrap(text), "label", style, wide)])
         else:
             d.left_out.append(f"label {text!r}: its part shows too thin here to point at")
     W, th = d.size[0], style["text_mm"]
-    x_run, x_text = W + LEVEL_ZONE, W + LEVEL_ZONE + LEADER_RUN
-    taken, chosen = [t.box for t in d.texts], []
+    x_run = max([W + LEVEL_ZONE] + [t.box[2] + 1.5 for t in d.texts if t.kind == "level"])
+    x_text, chosen = x_run + LEADER_RUN, []
     reach = [(e, max(e[0][0], e[1][0]), min(e[0][1], e[1][1]) - .3, max(e[0][1], e[1][1]) + .3) for e in ink]
-    for pts, t in outside:                                    # a leader runs along no edge and through no text
+    for ids, pts, t in outside:                               # a leader runs along no edge and through no text
+        taken = [q.box for q in d.texts]
+
         def cost(p):
             run = (p, (x_run, p[1]))
             near = [e for e, x, lo, hi in reach if lo <= p[1] <= hi and x > p[0]]        # the run is horizontal
             never = (sum(_on_top(*run, *e) for e in near) + sum(_hits(b, *run) for b in taken)
-                     + sum(_on_top(*run, i.a, i.b, 1.0) or (i.kind == "radius" and _cross(*run, i.a, i.b)) for i in d.lines) + sum(abs(q[1] - p[1]) < 0.8 for q, _ in chosen))
+                     + sum(_on_top(*run, i.a, i.b, 1.0) or _cross(*run, i.a, i.b) for i in d.lines)
+                     + sum(math.dist(p, q) < ARROW + DOT + .3 or _hits((min(q[0], q[0] + ARROW * v[0]) - DOT, min(q[1], q[1] + ARROW * v[1]) - DOT,
+                           max(q[0], q[0] + ARROW * v[0]) + DOT, max(q[1], q[1] + ARROW * v[1]) + DOT), *run) for q, v in d.arrows)
+                     + sum(max(abs(p[0] - q[0]), abs(p[1] - q[1])) < TICK + DOT for q in d.ticks)
+                     + sum(_overlap((p[0] - DOT, p[1] - DOT, p[0] + DOT, p[1] + DOT), b) for b in taken) )
             return never, sum(_cross(*run, *e) for e in near) * .6 + (W - p[0]) * .05        # crossing is only less nice
         p = min(pts, key=cost)
+        if cost(p)[0] or sum(_cross(p, (x_run, p[1]), *e) for e in ink) > 4:          # a long way out: try right beside the part
+            if _beside(d, shown, ids, t, ink, style, wide):
+                continue
         if cost(p)[0]:
             d.left_out.append(f"label {' '.join(t.text.split())!r}: no free line for its leader")
             continue
         chosen.append((p, t))
+        d.dots.append(p)
+        d.lines.append(Line(p, (x_run, p[1]), "leader"))
     chosen.sort(key=lambda c: c[0][1])
     ys = [c[0][1] for c in chosen]
     for _ in range(200):                                      # push apart; the order stays, so leaders cannot cross
@@ -396,9 +596,39 @@ def _labels(d, shown, labels, style, wide, ink):
     for (p, t), y in zip(chosen, ys):
         t.x, t.y = x_text + 1 + t.w / 2, y
         d.texts.append(t)
-        d.dots.append(p)
-        d.lines.append(Line(p, (x_run, p[1]), "leader"))
         d.lines.append(Line((x_run, p[1]), (x_text, y), "leader"))
+
+
+def _beside(d, shown, ids, t, ink, style, wide):
+    """The label on free space close to its part, with a short leader."""
+    pts, best = _anchors(d, shown, ids, 24, spread=True), None
+    for L in (6, 9, 13):                                      # the shortest leader that works
+        far, near = L + t.w + 2, {}
+        for p in pts:
+            near[p] = [e for e in ink if min(e[0][0], e[1][0]) < p[0] + far and max(e[0][0], e[1][0]) > p[0] - far
+                       and min(e[0][1], e[1][1]) < p[1] + far and max(e[0][1], e[1][1]) > p[1] - far]
+            spot = p[0] - DOT, p[1] - DOT, p[0] + DOT, p[1] + DOT
+            if any(max(abs(p[0] - q[0]), abs(p[1] - q[1])) < TICK + DOT for q in d.ticks + d.dots) or any(_overlap(spot, q.box) for q in d.texts):
+                continue
+            for k in (0, 1, 2, 4, 5, 6, 7, 8, 10, 11):        # every 30 degrees, but not straight up or down
+                x, y = math.cos(k * math.pi / 6), math.sin(k * math.pi / 6)
+                end = p[0] + L * x, p[1] + L * y
+                b = Text(end[0] + math.copysign(t.w / 2 + .8, x), end[1], t.text, "label", t.w, t.h)
+                if b.box[0] < 1 or b.box[2] > d.size[0] - 1 or b.box[1] < 1 or b.box[3] > d.size[1] - 1:
+                    continue
+                c = sum(_cross(p, end, *e) for e in near[p])
+                if c > 2 or (best and c >= best[0][0]):
+                    continue
+                if _clear(d, b.box, [(p, end)], near[p], .6) and not any(_on_top(p, end, *e) for e in near[p]):
+                    best = (c, L), b, p, end
+        if best:
+            break
+    if not best or best[0][0] > 2:
+        return False
+    d.texts.append(best[1])
+    d.dots.append(best[2])
+    d.lines.append(Line(best[2], best[3], "leader"))
+    return True
 
 
 def _place_inside(d, shown, box, text, style, wide, ink, part):
@@ -438,11 +668,23 @@ def check(d, ink):
                 bad(f"{q.kind} line through {t.text!r}", t, q)
         if any(_hits(t.box, *e) for e in ink):
             bad(f"part edge through {t.text!r}", t)
+        if any(_overlap(t.box, (x - TICK, y - TICK, x + TICK, y + TICK), .05) for x, y in d.ticks):
+            bad(f"slash on {t.text!r}", t)
+        if any(_overlap(t.box, (x - DOT, y - DOT, x + DOT, y + DOT)) for x, y in d.dots):
+            bad(f"label dot on {t.text!r}", t)
+    marks = [((x, y), (x, y), DOT, "label dot") for x, y in d.dots] + [(p, (p[0] + ARROW * v[0], p[1] + ARROW * v[1]), .4, "arrow") for p, v in d.arrows]
+    marks += [((x, y), (x, y), TICK * .7, "slash") for x, y in d.ticks]
+    for i, (a, b, r, n) in enumerate(marks):
+        for c, e, q, m in marks[i + 1:]:
+            if n == m == "slash":
+                continue
+            if min(math.dist(x, y) for x in (a, b, ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)) for y in (c, e, ((c[0] + e[0]) / 2, (c[1] + e[1]) / 2))) < r + q:
+                bad(f"{n} on {m}")
     for i, p in enumerate(d.lines):
         for q in d.lines[i + 1:]:
             if _on_top(p.a, p.b, q.a, q.b, .2):
                 bad(f"{p.kind} line on {q.kind} line", p, q)
-            elif {"leader", "radius"} & {p.kind, q.kind} and _cross(p.a, p.b, q.a, q.b):
+            elif {"leader", "radius", "angle"} & {p.kind, q.kind} and _cross(p.a, p.b, q.a, q.b):
                 bad(f"{p.kind} line crosses {q.kind} line", p, q)
         if p.kind in ("leader", "radius") and any(_on_top(p.a, p.b, *e, .15) for e in ink):
             bad(f"{p.kind} line runs along a part edge", p)
@@ -452,13 +694,38 @@ def arrange(shown, scale, labels, style, wide, already=None) -> Drawing:
     """wide(text) gives the printed width in mm. `already` collects the chains of earlier views, to avoid repeats."""
     d = Drawing(scale, ((shown.u1 - shown.u0) / scale, (shown.v1 - shown.v0) / scale))
     ink = _ink(d, shown)
-    _chains(d, shown, style, wide, set() if already is None else already)
+    already = set() if already is None else already
+    _chains(d, shown, style, wide, already)
     if shown.view.kind != "plan":
         _levels(d, shown, style, wide)
+    _stacks(d, shown, style, wide, ink, already)
+    d.axes = [e for q in shown.tubes for e in _tube_axis(d, shown, q)]
+    _angles(d, shown, style, wide, ink)
     _radii(d, shown, style, wide, ink)
     _labels(d, shown, sorted(labels, key=lambda q: not q.get("inside")), style, wide, ink)
     check(d, ink)
     return d
+
+
+def _tube_axis(d, shown, tube):
+    """Its centre line, only where the tube can be seen."""
+    i, k, lo, hi, f, t = tube
+    c, n, runs = (lo + hi) / 2, max(int((t - f) / shown.cell), 1), []
+    for j in range(n):
+        at = f + (j + .5) * (t - f) / n
+        p = (c, at) if k == 0 else (at, c)
+        x, y = int((p[0] - shown.u0) / shown.cell), int((p[1] - shown.v0) / shown.cell)
+        if 0 <= x < shown.nu and 0 <= y < shown.nv and shown.owner[y * shown.nu + x] == i:
+            if runs and runs[-1][2] == j - 1:
+                runs[-1][1:] = p, j
+            else:
+                runs.append([p, p, j])
+    return [tuple(((p[0] - shown.u0) / d.scale, (p[1] - shown.v0) / d.scale) for p in r[:2]) for r in runs if math.dist(*r[:2]) > 5 * shown.cell]
+
+
+def detail_scale(box, main, choices=(1, 2, 5, 10, 20)):
+    """Largest scale at which the detail stays under 120 mm, but always larger than its view."""
+    return next((s for s in choices if max(box[2] - box[0], box[3] - box[1]) / s <= 120 and s < main), max([s for s in choices if s < main], default=1))
 
 
 def best_scale(size, choices=(1, 2, 5, 10, 20, 25, 50)) -> int:
