@@ -58,7 +58,8 @@ class Drawing:
     arrows: list = field(default_factory=list)     # tip and direction of each radius arrow
     axes: list = field(default_factory=list)       # centre lines of tubes
     angles: list = field(default_factory=list)     # for step 6: (corner, two directions in degrees, radius, text)
-    radii: list = field(default_factory=list)      # for step 6: (part, centre and radius in mm, text)
+    labels: list = field(default_factory=list)     # for step 6: {part, text, at (text centre), dot, mid, end (leader)}
+    radii: list = field(default_factory=list)      # for step 6: (part, centre and radius in mm, text, arc, tip, line end on paper)
 
     @property
     def extent(self):
@@ -480,7 +481,7 @@ def _radii(d, shown, style, wide, ink, limit=6):
         d.texts.append(box)
         d.lines.append(Line(tip, end, "radius"))
         d.arrows.append((tip, way))
-        d.radii.append((a["part"], a["centre"], a["r"], text))
+        d.radii.append((a["part"], a["centre"], a["r"], text, a["angles"], tip, end))
 
 
 # ---- labels -----------------------------------------------------------------------------------------------------
@@ -579,7 +580,7 @@ def _labels(d, shown, labels, style, wide, ink):
         if cost(p)[0]:
             d.left_out.append(f"label {' '.join(t.text.split())!r}: no free line for its leader")
             continue
-        chosen.append((p, t))
+        chosen.append((p, t, ids))
         d.dots.append(p)
         d.lines.append(Line(p, (x_run, p[1]), "leader"))
     chosen.sort(key=lambda c: c[0][1])
@@ -594,10 +595,11 @@ def _labels(d, shown, labels, style, wide, ink):
                 moved = True
         if not moved:
             break
-    for (p, t), y in zip(chosen, ys):
+    for (p, t, ids), y in zip(chosen, ys):
         t.x, t.y = x_text + 1 + t.w / 2, y
         d.texts.append(t)
         d.lines.append(Line((x_run, p[1]), (x_text, y), "leader"))
+        d.labels.append({"part": ids[0], "text": t.text, "at": (t.x, t.y), "dot": p, "mid": (x_run, p[1]), "end": (x_text, y)})
 
 
 def _beside(d, shown, ids, t, ink, style, wide):
@@ -629,6 +631,7 @@ def _beside(d, shown, ids, t, ink, style, wide):
     d.texts.append(best[1])
     d.dots.append(best[2])
     d.lines.append(Line(best[2], best[3], "leader"))
+    d.labels.append({"part": ids[0], "text": best[1].text, "at": (best[1].x, best[1].y), "dot": best[2], "end": best[3]})
     return True
 
 
@@ -649,6 +652,7 @@ def _place_inside(d, shown, box, text, style, wide, ink, part):
                     continue
                 if shown.owner[int(t.y / cell) * shown.nu + int(t.x / cell)] == part:
                     d.texts.append(t)
+                    d.labels.append({"part": part, "text": t.text, "at": (t.x, t.y)})
                     return True
     return False
 

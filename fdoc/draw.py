@@ -20,7 +20,8 @@ FOLDER = "FDOC"
 SHEET = (297.0, 210.0)                                        # A4 landscape, mm
 MARGIN, GAP, TITLE = 6.0, 6.0, 0.0                          # paper mm; the views carry no drawing title
 MARKERS = "FDOC - Markers"
-OWN_LC = "FDOC - Object"
+OWN_LC = "FDOC - Object"                       # one per project: every documented object's layers and FDOC's
+OWN_GO = "FDOC - As Modelled"                  # one per project: no rules, the model as it is
 MANIFESTS = Path.home() / "Documents" / "FDOC" / "drawn"
 
 
@@ -59,7 +60,7 @@ class Frame:
         d = (ly, -lx)
         pts = [q for p in model.parts for f in p["faces"] for lp in f for q in lp]
         far, near = max(q[0] * lx + q[1] * ly for q in pts), min(q[0] * lx + q[1] * ly for q in pts)
-        w = view.cut if view.kind == "section" else near - 800
+        w = view.cut if view.kind == "section" else near - max(800.0, margin)
         lo, hi = view.crop or (shown.u0 - margin, shown.u1 + margin)
         self.line = [tuple(c / 1000 for c in model.world((d[0] * u + lx * w, d[1] * u + ly * w))) for u in (lo, hi)]
         self.depth = (far - w) / 1000 + .05
@@ -75,12 +76,53 @@ def code(title: str) -> str:
     return ("".join(w[0] for w in words).upper() or "FDOC")[:5]
 
 
-def own_lc(title: str) -> str:
-    return f"FDOC - {title}" if title else OWN_LC
+def _black_pen(ac, pen_set) -> int:
+    """A black pen of the pen set the views use (P25003 sheets: black lines, black annotation); pen 1 when there is none."""
+    pt = _attr(ac, "PenTable").get(pen_set)
+    if pt:
+        got = ac.api("GetPenTableAttributes", {"attributeIds": [{"attributeId": pt["attributeId"]}]})["attributes"][0]
+        pens = [p.get("pen", p) for p in got.get("penTableAttribute", got).get("pens", [])]
+        black = [p for p in pens if max(p["color"].values()) < .01]
+        if black:
+            return min(black, key=lambda p: (p.get("weight", 1), p["index"]))["index"]
+    return 1
 
 
-def _own_layers(ac, model, names, extra=()) -> dict[str, dict]:
-    """FDOC's annotation goes on its own layers; its layer combination shows them and the object's layers, nothing else."""
+def _own_override(ac, pen_set):
+    """FDOC's one override combination: the model as it is, with every line, marker and text in black.
+    Colour only: each line keeps its own thickness."""
+    rule = {"name": "FDOC - Black Lines", "ruleGroupName": "FDOC", "criterion": {"or": [{"all3DTypes": True}, {"all2DTypes": True}]},
+            "style": {"lineMarkerTextPen": _black_pen(ac, pen_set), "overridePenColorAndThickness": False}}
+    got = ac.call("GetGraphicOverrideRulesByName", {"graphicOverrideRules": [{"name": rule["name"], "ruleGroupName": "FDOC"}]})["graphicOverrideRules"][0]
+    if "graphicOverrideRuleId" in got:
+        rid = got["graphicOverrideRuleId"]
+        ac.call("ModifyGraphicOverrideRules", {"graphicOverrideRules": [{"graphicOverrideRuleId": rid, "style": rule["style"]}]})
+    else:
+        rid = ac.call("CreateGraphicOverrideRules", {"graphicOverrideRules": [rule]})["graphicOverrideRuleIds"][0]
+        rid = rid.get("graphicOverrideRuleId", rid)
+    combos = {c["name"]: c for c in ac.call("GetGraphicOverrideCombinations", {})["graphicOverrideCombinations"]}
+    ids = [{"graphicOverrideRuleId": rid}]
+    if OWN_GO in combos:
+        ac.call("ModifyGraphicOverrideCombinations", {"graphicOverrideCombinations": [{
+            "graphicOverrideCombinationId": combos[OWN_GO]["graphicOverrideCombinationId"], "graphicOverrideRuleIds": ids}]})
+    else:
+        ac.call("CreateGraphicOverrideCombinations", {"graphicOverrideCombinations": [{"name": OWN_GO, "graphicOverrideRuleIds": ids}]})
+
+
+def _shown(ac, name) -> set:
+    """Indices of the layers a layer combination shows; empty when it is not there."""
+    lc = _attr(ac, "LayerCombination").get(name)
+    if not lc:
+        return set()
+    layers = {a["attributeId"]["guid"]: a["index"] for a in _attr(ac, "Layer").values()}
+    got = ac.call("GetLayerCombinations", {"attributes": [{"attributeId": lc["attributeId"]}]})["layerCombinations"][0]
+    got = got.get("layerCombination", got)
+    return {layers.get(x["attributeId"]["guid"]) for x in got.get("layers", []) if not x.get("isHidden")} - {None}
+
+
+def _own_layers(ac, model, names, extra=(), keep=()) -> dict[str, dict]:
+    """FDOC's annotation goes on its own layers. FDOC's one layer combination shows them and the layers of every object
+    FDOC documented (`keep`, what it showed before this run), nothing else."""
     want = [n for n in (names["dim_layer"], names["label_layer"], MARKERS) if n.startswith("FDOC - ")]
     layers = _attr(ac, "Layer")
     new = [n for n in dict.fromkeys(want) if n not in layers]
@@ -89,14 +131,14 @@ def _own_layers(ac, model, names, extra=()) -> dict[str, dict]:
                                                      "intersectionGroupNr": 1} for n in new]})
         layers = _attr(ac, "Layer")
     if True:                                                  # also the working state of every run: all FDOC touches is visible
-        show = {p.get("layer") for p in model.parts} | {layers[n]["index"] for n in (names["dim_layer"], names["label_layer"], MARKERS) if n in layers} | set(extra)
+        show = set(keep) | {p.get("layer") for p in model.parts} | {layers[n]["index"] for n in (names["dim_layer"], names["label_layer"], MARKERS) if n in layers} | set(extra)
         ac.call("CreateLayerCombinations", {"overwriteExisting": True, "layerCombinationDataArray": [{"name": names["working_lc"], "layers": [
             {"attributeId": a["attributeId"], "isHidden": a["index"] not in show, "isLocked": False, "isWireframe": False,
              "intersectionGroupNr": 1} for a in layers.values()]}]})
     return layers
 
 
-def _view_element(ac, fr, view, ref, record, st=None, marker_layer=None):
+def _view_element(ac, fr, view, ref, record, st=None, marker_layer=None, busy=(), near=0.0):
     """The Section or Elevation marker on the plan, and its window."""
     ac.call("ChangeWindow", {"windowType": "FloorPlan"})       # markers can only be made from the plan
     kind = "Section" if view.kind == "section" else "Elevation"
@@ -106,12 +148,18 @@ def _view_element(ac, fr, view, ref, record, st=None, marker_layer=None):
         "startCoordinate": {"x": a[0], "y": a[1]}, "endCoordinate": {"x": b[0], "y": b[1]}, "depth": fr.depth,
         "name": view.name, "id": ref, "floorIndex": 0,
         "details": {"useElementPens": True, "storyHandleAppearance": "None", "horizontalRange": "Limited",
-                    "useUncutSurfaceFill": False,                   # black and white: no coloured surfaces
-                    "markerSize": 4.0, "textSize": (st or {}).get("textHeight", 2.0)}}]})
+                    "useUncutSurfaceFill": True,                    # the model as it is: its own surfaces
+                    "markerSize": 2.0, "textSize": 2.0}}]})          # small markers on the plan
     el = [e["elementId"] for e in res["elements"] if "elementId" in e]
     if not el:
         raise TapirError(f"{view.name}: {kind} not made: {json.dumps(res)[:300]}")
     record["elements"] += [x["guid"] for x in el]
+    # One head, at the end with less of the plan's own annotation around it, and only short stubs of the line.
+    # Archicad keeps "no middle line" only once the line is no longer continuous, so two calls (test.pln, 2026-12-21).
+    crowd = [sum(math.dist(p, q) < near for q in busy) for p in (a, b)]
+    at_end = crowd[0] > crowd[1]
+    for details in ({"continuous": False, "showMarkerAtBeginning": not at_end, "showMarkerAtEnd": at_end}, {"showLineAtMiddle": False}):
+        ac.call("SetSectionsAndElevationsDetails", {"elementsWithDetails": [{"elementId": x, "details": details} for x in el]})
     db = [x for x in ac.call("GetDatabases", {"types": [kind]})["databases"] if x["databaseId"]["guid"] not in before]
     if len(db) != 1:
         raise TapirError(f"{view.name}: expected one new {kind} window, found {len(db)}")
@@ -167,6 +215,7 @@ def _dimensions(ac, fr, shown, drawing, st, record, report, name):
             want.append([y * 1000])
     if not dims:
         return
+    report.setdefault("chains", {})[name] = len(dims)
     out = ac.call("CreateAssociativeDimensions", {"dimensionsData": dims})["elements"]
     ok = []
     for i, r in enumerate(out):
@@ -184,6 +233,110 @@ def _dimensions(ac, fr, shown, drawing, st, record, report, name):
                 got = got[1:]
             if len(got) != len(want[i]) or any(abs(g - w) > .5 for g, w in zip(got, want[i])):
                 report["wrong"].append({"view": name, "shown": [round(g, 1) for g in got], "model": [round(w, 1) for w in want[i]]})
+
+
+def _curves(ac, fr, shown, drawing, st, layer, record, report, name):
+    """Radius and angle dimensions with Archicad's own tools, read back and compared with the model.
+    A Radial Dimension measures only an Arc, a Circle or a curved Wall (GAPS 16): a rounded furniture edge is none of
+    these, so FDOC traces a 2D Arc on the edge, on its dimension layer, and links the Radial Dimension to that Arc."""
+    s = drawing.scale
+    paper = lambda p: fr.to(shown.u0 + p[0] * s, shown.v0 + p[1] * s)                       # noqa: E731
+    pen = {k: st[k] for k in ("textHeight", "textPen") if k in st}
+    if drawing.radii:
+        arcs, wanted = [], []
+        for part, c, r, text, angles, tip, end in drawing.radii:
+            o, t = fr.to(*c), paper(tip)
+            mid = math.atan2(t[1] - o[1], t[0] - o[0])
+            around = sorted(((math.atan2(*reversed([q - p for q, p in zip(fr.to(c[0] + r * math.cos(a), c[1] + r * math.sin(a)), o)]))
+                              - mid + math.pi) % (2 * math.pi) - math.pi) for a in angles)
+            arcs.append({"origin": {"x": o[0], "y": o[1]}, "radius": r / 1000, "layerIndex": layer, "linePenIndex": st.get("linePen", 1),
+                         "begAngle": mid + min(around[0], -.05), "endAngle": mid + max(around[-1], .05)})
+            n = text.split("x R")[0] + "x R" if "x R" in text else "R"
+            wanted.append((paper(end), n, r, text))
+        made = ac.call("CreateArcs", {"arcsData": arcs})["elements"]
+        dims = []
+        for m, (e, prefix, r, text) in zip(made, wanted):
+            if "elementId" not in m:
+                report["failed"].append(f"{name}, {text}: no Arc to measure: {str(m.get('error'))[:120]}")
+                continue
+            record["elements"].append(m["elementId"]["guid"])
+            dims.append((m["elementId"], {"elementId": m["elementId"], "dimensionLineEnd": {"x": e[0], "y": e[1]}, "layerIndex": layer,
+                                          "prefix": prefix, "showOrigin": False, "linePen": st.get("linePen", 1), "marker": st.get("marker"), **pen}, r, text))
+        if dims:
+            out = ac.call("CreateRadialDimensions", {"radialDimensionsData": [d for _, d, _, _ in dims]})["elements"]
+            ok = [(r, text, o) for (_, _, r, text), o in zip(dims, out) if "elementId" in o]
+            for (_, _, _, text), o in zip(dims, out):
+                if "elementId" not in o:
+                    report["failed"].append(f"{name}, {text}: {str(o.get('error'))[:160]}")
+            record["elements"] += [o["elementId"]["guid"] for _, _, o in ok]
+            report["dimensions"] += len(ok)
+            got = ac.call("GetDetailsOfElements", {"elements": [o for _, _, o in ok]})["detailsOfElements"] if ok else []
+            for (r, text, _), g in zip(ok, got):
+                rad = (g.get("details") or {}).get("radius")
+                if rad is None or abs(rad * 1000 - r) > .5:
+                    report["wrong"].append({"view": name, "shown": text, "model": round(r, 1), "read": rad})
+    if drawing.angles:
+        dims, want = [], []
+        for p, r_deg, e_deg, R, text in drawing.angles:
+            q = lambda deg, L: paper((p[0] + L * math.cos(math.radians(deg)), p[1] + L * math.sin(math.radians(deg))))  # noqa: E731
+            a = paper(p)
+            dims.append({"firstLine": {"begCoordinate": {"x": a[0], "y": a[1]}, "endCoordinate": dict(zip("xy", q(r_deg, R))) },
+                         "secondLine": {"begCoordinate": {"x": a[0], "y": a[1]}, "endCoordinate": dict(zip("xy", q(e_deg, R)))},
+                         "arcPosition": dict(zip("xy", q((r_deg + e_deg) / 2, R))), "smallArc": True, "layerIndex": layer,
+                         "pen": st.get("linePen", 1), "marker": st.get("marker"), **pen})
+            want.append(abs((e_deg - r_deg + 180) % 360 - 180))
+        out = ac.call("CreateAngleDimensions", {"angleDimensionsData": dims})["elements"]
+        ok = [(w, o) for w, o in zip(want, out) if "elementId" in o]
+        report["failed"] += [f"{name}, angle {i}: {str(o.get('error'))[:160]}" for i, o in enumerate(out) if "elementId" not in o]
+        record["elements"] += [o["elementId"]["guid"] for _, o in ok]
+        report["dimensions"] += len(ok)
+        got = ac.call("GetDetailsOfElements", {"elements": [o for _, o in ok]})["detailsOfElements"] if ok else []
+        for (w, _), g in zip(ok, got):
+            d = g.get("details") or {}
+            v = next((d[k] for k in ("angle", "measuredAngle", "value") if isinstance(d.get(k), (int, float))), None)
+            if v is not None and abs(math.degrees(v) - w) > .5 and abs(v - w) > .5:
+                report["wrong"].append({"view": name, "shown": round(w, 1), "read": v})
+
+
+def _labels(ac, fr, shown, drawing, st, model, record, report, name):
+    """The preview's labels as Archicad Labels: plain text the user edits later, tied to their part where Archicad
+    allows it, on FDOC's label layer (the Label tool default during the run). P25003: uppercase Arial, a dot on the
+    part and a straight leader, no frame."""
+    if not drawing.labels:
+        return
+    s = drawing.scale
+    paper = lambda p: dict(zip("xy", fr.to(shown.u0 + p[0] * s, shown.v0 + p[1] * s)))       # noqa: E731
+    pen = st.get("textPen", 1)
+    data = []
+    for lab in drawing.labels:
+        lead = "dot" in lab
+        right = not lead or lab["end"][0] >= lab["dot"][0]
+        one = {"labelClass": "Text", "text": lab["text"], "parentElementId": {"guid": model.parts[lab["part"]]["guid"]},
+               "style": {"fontName": st.get("textStyle", {}).get("fontName", "Arial Narrow"), "height": st.get("textHeight", 2.8),   # as the preview
+                         "penIndex": pen,
+                         **({"anchor": "LeftMiddle" if right else "RightMiddle"} if lead else {})},   # no leader: Archicad places it
+               "leaderLine": {"hasLeaderLine": lead, "framed": False}}
+        if lead:
+            one["leaderLine"].update({"penIndex": pen, "leaderShape": "Segmented", "anchorPoint": "Middle",
+                                      "arrowType": "FullCircle", "arrowVisible": True, "arrowPenIndex": pen, "arrowSize": 1.0})
+            end = lab["end"]
+            one.update({"begCoordinate": paper(lab["dot"]), "midCoordinate": paper(lab.get("mid") or
+                        ((lab["dot"][0] + end[0]) / 2, (lab["dot"][1] + end[1]) / 2)), "endCoordinate": paper(end)})
+        else:
+            one.update({"begCoordinate": paper(lab["at"]), "endCoordinate": paper(lab["at"])})
+        data.append(one)
+    out = ac.call("CreateLabels", {"labelsData": data})["elements"]
+    again = [i for i, o in enumerate(out) if "elementId" not in o]
+    if again:                                                 # a part Archicad will not tie a label to in this view
+        for i, o in zip(again, ac.call("CreateLabels", {"labelsData": [{k: v for k, v in data[i].items() if k != "parentElementId"}
+                                                                       for i in again]})["elements"]):
+            out[i] = o
+    for lab, o in zip(drawing.labels, out):
+        if "elementId" in o:
+            record["elements"].append(o["elementId"]["guid"])
+            report["labels"] = report.get("labels", 0) + 1
+        else:
+            report["failed"].append(f"{name}, label {lab['text']!r}: {str(o.get('error'))[:140]}")
 
 
 def _window(fr, shown, drawing):
@@ -283,16 +436,16 @@ def _same_object(project: str, model, title="") -> list[Path]:
     return out
 
 
-def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=lambda t: None, sheets=False,
+def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=lambda t, p=None: None, sheets=False,
              title: str = "") -> dict:
     """todo: [(view, shown, drawing)]. The views and their saved views always; A4 sheets only with `sheets`.
     `title` names the set: its View Map folder, its marker IDs and its layer combination. A new title makes a new set
     and leaves the older ones alone; the same title on the same object replaces its own set.
     Returns a report; the manifest is saved after every step."""
     title = title.strip()
-    names = {**names, "working_lc": own_lc(title)}
-    if names["layer_combination"] == OWN_LC:
-        names["layer_combination"] = names["working_lc"]
+    # FDOC's views always use its own layer combination and override (one each per project), whatever the window held
+    names = {**names, "working_lc": OWN_LC, "layer_combination": OWN_LC, "graphic_override": OWN_GO}
+    keep = _shown(ac, OWN_LC)                                 # the objects documented before stay shown
     t0, path = time.time(), _manifest_path(project, model, title)
     path.parent.mkdir(parents=True, exist_ok=True)
     earlier = _same_object(project, model, title)
@@ -308,19 +461,20 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
     # Archicad treats an element on a hidden layer as locked: it can neither delete it nor move it to another layer.
     # So a run works in FDOC's own layer combination, places markers straight on FDOC's marker layer, and puts back
     # the user's layer combination and tool defaults at the end.
-    layers = _own_layers(ac, model, names)
+    layers = _own_layers(ac, model, names, keep=keep)
     if names["dim_layer"] not in layers:
         raise TapirError(f"the layer {names['dim_layer']!r} is not in this project")
+    _own_override(ac, names["pen_set"])
     ac.call("ChangeWindow", {"windowType": "FloorPlan", "storyIndex": 0})
     was_lc = ac.call("GetCurrentLayerCombination", {}).get("layerCombinationId")
     own = _attr(ac, "LayerCombination").get(names["working_lc"])
     if own:
         ac.call("ActivateLayerCombination", {"attributeId": own["attributeId"]})
-    kinds = ["CutPlane", "Elevation"]
+    kinds = ["CutPlane", "Elevation", "Label"]
     was_def = [d for d in ac.call("GetLayerOfElementDefaults", {"elementTypes": kinds})["layersOfElementDefaults"] if "layerId" in d]
-    if MARKERS in layers:
-        ac.call("SetLayerOfElementDefaults", {"layersOfElementDefaults": [
-            {"elementType": k, "layerId": layers[MARKERS]["attributeId"]} for k in kinds]})
+    own_def = {"CutPlane": MARKERS, "Elevation": MARKERS, "Label": names["label_layer"]}
+    ac.call("SetLayerOfElementDefaults", {"layersOfElementDefaults": [
+        {"elementType": k, "layerId": layers[n]["attributeId"]} for k, n in own_def.items() if n in layers]})
 
     def put_back():
         ac.call("ChangeWindow", {"windowType": "FloorPlan", "storyIndex": 0})
@@ -333,15 +487,19 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
     manifest["leftover"] = []                                 # what fails to go stays here, for the next run
     # never DeleteNavigatorItems on a saved view and then its marker: that crashed Archicad 30 (GAPS 12)
     if gone:                                                  # only what the last run made, a kind at a time (GAPS 12)
-        tell("Removing what FDOC drew last time...")
+        tell("Removing what FDOC drew last time...", .03)
         have = {d["elementId"]["guid"]: d.get("type") for d in
                 [{"elementId": {"guid": g}, **x} for g, x in zip(gone, ac.call("GetDetailsOfElements", {
                     "elements": [{"elementId": {"guid": g}} for g in gone]})["detailsOfElements"])] if "error" not in d}
         hid = {x.get("layerIndex") for x in ac.call("GetDetailsOfElements", {"elements": [{"elementId": {"guid": g}} for g in have]})["detailsOfElements"]}
-        _own_layers(ac, model, names, hid)                    # for a moment also the layers of what goes
+        _own_layers(ac, model, names, hid, keep)                    # for a moment also the layers of what goes
         ac.call("ActivateLayerCombination", {"attributeId": own["attributeId"]})
-        for kinds in (("Drawing",), ("Dimension",), None):
-            some = [g for g, t in have.items() if (t in kinds if kinds else t not in ("Drawing", "Dimension"))]
+        # a kind at a time, the content of a view before its marker: one call that mixed markers with the radial
+        # dimensions and arcs inside their views failed whole (test.pln, 2026-12-21)
+        dims, done = ("Dimension", "RadialDimension", "AngleDimension", "LevelDimension", "Label"), ("Drawing", "Dimension", "RadialDimension", "Label",
+                                                                                           "AngleDimension", "LevelDimension", "Arc")
+        for kinds in (("Drawing",), dims, ("Arc",), None):
+            some = [g for g, t in have.items() if (t in kinds if kinds else t not in done)]
             if some:
                 ids = [{"elementId": {"guid": g}} for g in some]
                 ac.call("UnlockElements", {"elements": ids})          # Archicad locks new markers
@@ -350,7 +508,7 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
                 manifest["leftover"] += [g for g, _ in stuck]
                 report["failed"] += [f"not removed from the last run: {g[:8]}: {r.get('error', {}).get('message', '')[:120]}" for g, r in stuck]
                 time.sleep(1)
-        _own_layers(ac, model, names)
+        _own_layers(ac, model, names, keep=keep)
         ac.call("ActivateLayerCombination", {"attributeId": own["attributeId"]})
     left = {n["navigatorItemId"]["guid"] for n in _tree(ac, "ViewMap")}
     plans = [{"navigatorItemId": {"guid": v["saved_view"]}} for v in manifest.get("views", {}).values()
@@ -369,12 +527,22 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
             f.unlink()
     look_ = {**st, "layerIndex": layers[names["dim_layer"]]["index"]}
     letters = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    clear = 150.0                                             # section and elevation lines reach past the plan's annotation
+    busy, near = [], 0.0
+    for view, shown, drawing in todo:
+        if view.kind == "plan":
+            x0, y0, x1, y1 = drawing.extent
+            W, H = drawing.size
+            clear = max(clear, (max(-x0, -y0, x1 - W, y1 - H, 0) + 8) * drawing.scale)
+            pf = Frame(model, view, shown)                    # where the plan's own texts are, in metres
+            busy = [pf.to(shown.u0 + t.x * drawing.scale, shown.v0 + t.y * drawing.scale) for t in drawing.texts]
+            near = 12 * drawing.scale / 1000
     placed = []
     try:
-        for view, shown, drawing in todo:
-            tell(f"Drawing {view.name}...")
+        for i, (view, shown, drawing) in enumerate(todo):
+            tell(f"Drawing {view.name} ({i + 1} of {len(todo)})...", .05 + .9 * i / max(len(todo), 1))
             rec = manifest["views"][view.name] = {"kind": view.kind, "elements": []}
-            fr = Frame(model, view, shown)
+            fr = Frame(model, view, shown, clear)
             win = _window(fr, shown, drawing)
             pad = .1 * max(win[2] - win[0], win[3] - win[1])
             zoom = {"xMin": win[0] - pad, "yMin": win[1] - pad, "xMax": win[2] + pad, "yMax": win[3] + pad}
@@ -387,19 +555,26 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
                                     f"{ref} {view.name}", names, drawing.scale, zoom, rec, title or FOLDER)
                 ac.call("ChangeWindow", {"windowType": "FloorPlan", "storyIndex": story})
             else:
-                el, db, item = _view_element(ac, fr, view, ref, rec, st, layers.get(MARKERS, {}).get("index"))
+                had = {n["navigatorItemId"]["guid"] for n in _tree(ac, "ProjectMap") if "navigatorItemId" in n}
+                el, db, item = _view_element(ac, fr, view, ref, rec, st, layers.get(MARKERS, {}).get("index"), busy, near)
                 save()
-                saved = _saved_view(ac, lambda n: n.get("type") == item and n.get("prefix") == ref,
+                # only the marker made just now: an older one with the same ID (one that would not delete) must not get
+                # the saved view, or deleting it later takes the new view along (test.pln, 2026-12-21)
+                saved = _saved_view(ac, lambda n: n.get("type") == item and n.get("prefix") == ref
+                                    and n.get("navigatorItemId", {}).get("guid") not in had,
                                     view.name, names, drawing.scale, zoom, rec, title or FOLDER)   # Archicad shows the marker ID before it
                 ac.call("ChangeWindow", {"databaseId": db})
             save()
             _dimensions(ac, fr, shown, drawing, look_, rec, report, view.name)
+            _curves(ac, fr, shown, drawing, st, look_["layerIndex"], rec, report, view.name)
+            if view.kind != "plan":                           # the plan has no labels
+                _labels(ac, fr, shown, drawing, st, model, rec, report, view.name)
             save()
             report["views"] += 1
             placed.append({"name": view.name, "saved": saved, "scale": drawing.scale, "window": win,
                            "paper": ((win[2] - win[0]) * 1000 / drawing.scale, (win[3] - win[1]) * 1000 / drawing.scale)})
         if sheets:
-            tell("Putting the views on A4 sheets...")
+            tell("Putting the views on A4 sheets...", .95)
             _sheets(ac, placed, project, manifest, report)
     finally:
         save()

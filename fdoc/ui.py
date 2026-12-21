@@ -25,7 +25,7 @@ TEXTS = read.SAMPLES.parent / "labels"
 SETTINGS = read.SAMPLES.parent / "settings.json"                        # last choices; used again when the project has them
 WANT = {"dimension": ("Dimension",), "radial": ("Rad. Dimension",), "angle": ("Angle Dimension",), "level": ("Elevation Dimension", "Dimension"), "label": ("Label - Text", "Label"),
         "units": ("Plain Millimeter",), "dim_layer": ("FDOC - Dimensions",), "label_layer": ("FDOC - Labels",),
-        "layer_combination": ("FDOC - Object",), "graphic_override": ("FDOC - Furniture Detail",),
+        "layer_combination": ("FDOC - Object",), "graphic_override": ("FDOC - As Modelled",),                    # one per project, the model as it is
         "mvo": ("05 Sections and Elevations",), "pen_set": ("05 Detailing",)}
 
 
@@ -79,6 +79,9 @@ class App:
         self.widths = {}
         s = ttk.Style()
         s.theme_use("clam")
+        for name, colour in (("FDOC", C["accent"]), ("FDOC.Done", C["ok"]), ("FDOC.Stopped", C["bad"])):
+            s.configure(f"{name}.Horizontal.TProgressbar", background=colour, troughcolor=C["card"], bordercolor=C["line"],
+                        lightcolor=colour, darkcolor=colour, thickness=8)
         s.configure("TCombobox", fieldbackground=C["card"], background=C["card"], bordercolor=C["line"], lightcolor=C["card"],
                     darkcolor=C["card"], arrowcolor=C["muted"], foreground=C["text"], padding=4, arrowsize=14)
         s.map("TCombobox", fieldbackground=[("readonly", C["card"])], selectbackground=[("readonly", C["card"])],
@@ -123,11 +126,15 @@ class App:
         self.v["per_story"].set("1")
         self.v["around"].set("0")
         self.v["scale"].set("1:10")
-        self.v["text"].set("2.0")
+        self.v["text"].set("2.8")                             # Arial Narrow 2.8 mm on paper, as the P25003 detail sheets
         self.v["pen"].set("1")
         try:
+            old = {"text": ("2.0",), "graphic_override": ("FDOC - Furniture Detail", "No Overrides"),
+                   "layer_combination": ("FDOC - Furniture", "FDOC - Object Documentation", "FDOC - Standard Test")}  # earlier defaults, not choices
             for k, x in json.loads(SETTINGS.read_text("utf-8")).items():
-                if k in self.v:
+                if k in ("layer_combination", "graphic_override"):
+                    continue                                  # always FDOC's own, one each per project
+                if k in self.v and x not in old.get(k, ()):
                     self.v[k].set(x)
         except (OSError, ValueError):
             pass                                              # first start
@@ -182,6 +189,8 @@ class App:
         tk.Label(bar, text="View Map folder", font=self.f["s"], bg=C["bg"], fg=C["muted"]).pack(side="right", padx=(10, 6))
         self.draw_note = tk.Label(bar, text="", font=self.f["s"], bg=C["bg"], fg=C["muted"])
         self.draw_note.pack(side="right", padx=10)
+        self.progress = ttk.Progressbar(bar, length=150, mode="determinate", maximum=100, style="FDOC.Horizontal.TProgressbar")
+        self.progress.pack(side="right", padx=(10, 0))
         self._draw_ready()
 
     def _stage(self, body):
@@ -330,6 +339,9 @@ class App:
             done, value, err = self.inbox.get()
             if err:
                 self.status.configure(text=str(err)[:120], fg=C["bad"])
+                if self.progress["value"] and self.progress["value"] < 100:
+                    self.progress.configure(style="FDOC.Stopped.Horizontal.TProgressbar")      # red: stopped
+                    self.draw_note.configure(text="Stopped: see the status line", fg=C["bad"])
             else:
                 done(value)
         self.root.after(80, self._poll)
@@ -398,7 +410,8 @@ class App:
         for key, b in self.combos:
             names = styles.get(b.source, [])
             if styles.get("layer_shows") is not None:          # FDOC's own, made when drawing if the project has none yet
-                own = {"layer_combination": "FDOC - Object", "dim_layer": "FDOC - Dimensions", "label_layer": "FDOC - Labels"}.get(key)
+                own = {"layer_combination": "FDOC - Object", "dim_layer": "FDOC - Dimensions", "label_layer": "FDOC - Labels",
+                       "graphic_override": "FDOC - As Modelled"}.get(key)
                 names = [own] + [n for n in names if n != own] if own else names
             b.configure(values=names)
             if self.v[key].get() not in names:
@@ -477,16 +490,25 @@ class App:
         title = self.v["doc_name"].get().strip() or _doc_name(self.parts)
         self.drawing = True
         self.draw_note.configure(text=f"Drawing {len(todo)} views in {name}...", fg=C["muted"])
-        tell = lambda t: self.inbox.put((lambda _: self.draw_note.configure(text=t), None, None))   # noqa: E731
+        self.progress.configure(value=1, style="FDOC.Horizontal.TProgressbar")
+
+        def tell(t, p=None):
+            def show(_):
+                self.draw_note.configure(text=t)
+                if p is not None:
+                    self.progress.configure(value=100 * p)
+            self.inbox.put((show, None, None))
 
         def done(r):
             self.drawing = False
             bad = r["failed"] + [f"{w['view']}: shown {w['shown']} model {w['model']}" for w in r["wrong"]]
             where = f" on {r['sheets']} A4 sheets" if r["sheets"] else ""
-            self.draw_note.configure(text=f"{r['dimensions']} dimensions in {r['views']} views{where}, "
+            labels = f", {r['labels']} labels" if r.get("labels") else ""
+            self.draw_note.configure(text=f"{r['dimensions']} dimensions{labels} in {r['views']} views{where}, "
                                      + (f"{len(bad)} problems (Show notes)" if bad else "all equal to the model"),
                                      fg=C["bad"] if bad else C["ok"])
             self.draw_problems = bad
+            self.progress.configure(value=100, style="FDOC.Done.Horizontal.TProgressbar")   # green: done
 
         def work():
             try:
@@ -724,7 +746,7 @@ class App:
                     self.back[v.key] = Shown(self.model, v, behind=g)
                 except ValueError:
                     self.back[v.key] = None                   # nothing stands behind it in this view
-            self.drawn[v.name] = (g, arrange.arrange(g, v.scale or scale, labels, style, self.wide, set() if v.parent else already))
+            self.drawn[v.name] = (g, arrange.arrange(g, v.scale or scale, [] if v.kind == "plan" else labels, style, self.wide, set() if v.parent else already))
         for v in self.views:
             if v.line or v.parent:
                 v.note.configure(text=self._cut_note(v) if not v.on or v.name in self.drawn else "misses the piece")
