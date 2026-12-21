@@ -63,7 +63,7 @@ class Model:
         for p, faces in zip(self.source, raw):
             faces = [[[(x - x0, y - y0, z) for x, y, z in lp] for lp in f] for f in faces]
             ax = list(zip(*(q for f in faces for lp in f for q in lp)))
-            self.parts.append({**{k: p[k] for k in ("guid", "id", "type", "material")}, "faces": faces,
+            self.parts.append({**{k: p[k] for k in ("guid", "id", "type", "material")}, "floor": p.get("floor"), "layer": p.get("layer"), "faces": faces,
                                "box": [(min(a), max(a)) for a in ax]})
         self.main = [self._main_edges(k) for k in range(3)]
         self.around = [{"faces": [[[(*self.local(q), q[2]) for q in lp] for lp in f] for f in p["faces"]]}
@@ -145,6 +145,28 @@ class Model:
                     best = score, at
         return best and best[1]
 
+    def story_plans(self, stories, cut=1100.0, below=0.0):
+        """One plan for every story the object reaches into: [(name, story index, cut height or None, floor)], heights in mm.
+        Cut and floor follow Archicad's own floor plan cut plane: `cut` above the story level, down to `below` under it."""
+        lo, hi = min(p["box"][2][0] for p in self.parts), max(p["box"][2][1] for p in self.parts)
+        s = sorted(stories, key=lambda q: q["level"])
+        out = []
+        for k, q in enumerate(s):
+            top = s[k + 1]["level"] if k + 1 < len(s) else math.inf
+            if hi > q["level"] + 1 and lo < top - 1:
+                floor = q["level"] - below if k else min(lo, q["level"] - below) - 1
+                h = q["level"] + cut
+                out.append((q["name"] or f"Story {q['index']}", q["index"], h if h < hi else None, floor))
+        return out
+
+    def on_story(self, index, cut):
+        """Like Archicad's plan of a story: the elements placed on it, and those of other stories that the cut goes through.
+        None when the parts do not say their story (a saved sample): then the plan is clipped at the story's floor."""
+        if any(p.get("floor") is None for p in self.parts):
+            return None
+        return frozenset(i for i, p in enumerate(self.parts) if p["floor"] == index
+                         or (cut is not None and p["box"][2][0] < cut < p["box"][2][1]))
+
     def suggest_cut(self, axis: int, lo=None, hi=None) -> float:
         """Crosses the most parts, but never runs inside a board that lies parallel to the cut. lo, hi: only in this stretch."""
         if lo is None:
@@ -183,6 +205,8 @@ class View:
         return v
 
     line = box = scale = parent = None                        # box and scale: an enlarged detail of the view `parent`
+    floor = story = None                                      # a story plan shows nothing below `floor` (mm), like Archicad's
+    only = None                                               # part indices a story plan shows: those of its story
 
     def follow(self):
         """A detail shows what its view shows, also after that view was moved or turned round."""
@@ -213,7 +237,7 @@ class View:
 
     @property
     def key(self):
-        return self.kind, self.look, self.cut, self.crop, self.box
+        return self.kind, self.look, self.cut, self.crop, self.box, self.floor, self.only
 
 
 # ---- helpers ----------------------------------------------------------------------------------------------------
@@ -409,6 +433,8 @@ class Shown:
         self.cut_parts, self.cut_box = set(), {}
         faces = []                                           # (part, loops in uvw)
         for i, p in enumerate(parts):
+            if view.only is not None and not behind and i not in view.only:
+                continue
             faces += [(i, [[view.to_uvw(q) for q in lp] for lp in f]) for f in p["faces"]]
         if w0 is not None:
             by = defaultdict(list)
@@ -418,6 +444,9 @@ class Shown:
             faces = [(i, [c for c in (_clip(lp, 2, w0) for lp in f) if len(c) > 2]) for i, f in faces]
         else:
             caps = {}
+        if view.kind == "plan" and view.floor is not None and view.only is None:   # the story below is not part of this plan
+            faces = [(i, [c for c in (_clip(lp, 2, -view.floor, -1) for lp in f) if len(c) > 2]) for i, f in faces]
+            faces = [(i, f) for i, f in faces if f]
         self.tubes = [] if behind else self._tubes(parts, faces)
         self.open = [(False, False), (False, False)]          # per direction: cropped at the low end, at the high end
         for k in (0, 1):

@@ -32,5 +32,9 @@ command catalog, not tried here.
 | Labels attached to parts, placed freely? | Yes: `parentElementId` + all three coordinates |
 | Flat timber, hatched stone, dashed equipment? | Graphic override: `fillType` Background on cut fills, `surfaceColor` on uncut surfaces, `lineType` Dashed by element ID |
 | Millimetres without changing the project? | `SetViewSettings.dimensionStyle` = `Plain Millimeter` |
+| Section window coordinates? | Across = project point projected on the line's direction (start to end); up = height from project zero. The section looks to the left of start to end. Confirmed on BANCEUY 2026-12-20: 8 dimensions, all equal to the model |
+| Drawing position on a layout? | Archicad keeps `position` as sent: it is where the view's model origin lies on the sheet; the clip polygon is in sheet coordinates. Confirmed on BANCEUY, AC30 |
+| A sheet without a title block? | `CreateLayout` with a new `masterLayoutName` makes an empty master of that size (FDOC A4 blank, 297 x 210 mm) |
+| Plans per story? | `ChangeWindow` FloorPlan + `storyIndex`; dimensions land on that story; the saved view comes from the story's `StoryItem` (prefix `0.`, `1.`, ...) |
 | Open a saved view? | Official MCP `switch_to_navigator_item`, path `test/FDOC - Furniture/FDOC-MB-2 Minibar Section 2` |
 

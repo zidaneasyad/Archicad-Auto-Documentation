@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ORDER = ("tapir", "frame", "arrange", "read", "ui")           # each one only needs those before it
+ORDER = ("tapir", "frame", "arrange", "read", "draw", "ui")           # each one only needs those before it
 
 HEAD = '''"""Furniture Auto Documentation (FDOC) - one-file version for the Tapir palette.
 

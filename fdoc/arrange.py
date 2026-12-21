@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 CHAIN_FIRST, CHAIN_STEP = 8.0, 6.5        # distance from the object to the first chain, and between chains
 GAP = 0.8                                 # smallest free space around a dimension text
+FIT = 1.6                                 # room Archicad needs besides the number to keep it between its slashes
 LEVEL_ZONE, LEADER_RUN = 14.0, 6.0        # right of the object: height marks, then the slanted part of the leaders
 MAIN, PART = 0.55, 0.18                   # an edge counts when it runs across this share of the object
 OUTLINE = 0.10                            # an edge of the silhouette counts sooner: nothing else shows that size
@@ -186,7 +187,7 @@ def _thin(pos, s, wide, style, limit=8):
     while len(pos) > 2:
         bad = []
         for i, (a, b) in enumerate(zip(pos, pos[1:])):
-            gap, need = (b[0] - a[0]) * s, wide(number(b[0] - a[0], style)) + GAP
+            gap, need = (b[0] - a[0]) * s, wide(number(b[0] - a[0], style)) + FIT
             if gap < need and not (i in (0, len(pos) - 2) and gap > 1.2):
                 bad.append((gap - need, i))
         if not bad:
@@ -262,7 +263,7 @@ def _chain(t, axis, origin, at, s, style, wide):
     for i, (a, b) in enumerate(zip(t, t[1:])):
         num = number(b[0] - a[0], style)
         w, mid = wide(num), (p[i] + p[i + 1]) / 2
-        if p[i + 1] - p[i] < w + GAP - 1e-6:                  # too tight: outside the chain
+        if p[i + 1] - p[i] < w + FIT - 1e-6:                  # too tight: outside the chain
             mid = p[i] - w / 2 - .9 if i == 0 else p[i + 1] + w / 2 + .9
         x, y = pt(mid)
         texts.append(Text(x - lift if axis else x, y if axis else y + lift, num, "dimension", w, th, upright=bool(axis)))
@@ -728,6 +729,6 @@ def detail_scale(box, main, choices=(1, 2, 5, 10, 20)):
     return next((s for s in choices if max(box[2] - box[0], box[3] - box[1]) / s <= 120 and s < main), max([s for s in choices if s < main], default=1))
 
 
-def best_scale(size, choices=(1, 2, 5, 10, 20, 25, 50)) -> int:
+def best_scale(size, choices=(1, 2, 5, 10, 20, 25, 50, 100, 200)) -> int:
     """Largest scale at which one view with its dimensions fits on half an A3 sheet."""
     return next((s for s in choices if max(size[0], size[1]) / s <= 140 and size[2] / s <= 205), choices[-1])

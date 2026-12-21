@@ -1,0 +1,408 @@
+"""Draws the arranged views into Archicad: real Sections, Elevations and story plans, a saved view with every setting
+named for each, real Dimension elements, and the views on A4 sheets without a title block.
+
+Archicad's section and elevation windows measure across along the marker line (a project point projected on the line's
+direction, start to end) and up from project zero; the marker looks to the left of start to end. The engine measures
+across from the object's own origin along the same direction, so the two differ by one constant per view.
+Everything made is written to a manifest; the next run deletes exactly that and nothing else.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+from pathlib import Path
+
+from .tapir import Tapir, TapirError
+
+FOLDER = "FDOC"
+SHEET = (297.0, 210.0)                                        # A4 landscape, mm
+MARGIN, GAP, TITLE = 6.0, 6.0, 0.0                          # paper mm; the views carry no drawing title
+MARKERS = "FDOC - Markers"
+OWN_LC = "FDOC - Object"
+MANIFESTS = Path.home() / "Documents" / "FDOC" / "drawn"
+
+
+def look(text_mm=2.0, pen=1) -> dict:
+    return {"textHeight": text_mm, "textPen": pen, "linePen": pen, "textStyle": {"fontName": "Arial Narrow"},
+            "marker": {"type": "SlashLine45", "pen": pen, "size": 1.5}, "defaultWitnessForm": "Small"}
+
+
+def _attr(ac: Tapir, kind: str) -> dict[str, dict]:
+    return {a["name"]: a for a in ac.call("GetAttributesByType", {"attributeType": kind})["attributes"]}
+
+
+def _tree(ac: Tapir, kind: str) -> list[dict]:
+    out = []
+
+    def walk(n):
+        n = n.get("navigatorItem", n)
+        out.append(n)
+        for c in n.get("children") or []:
+            walk(c)
+    walk(ac.api("GetNavigatorItemTree", {"navigatorTreeId": {"type": kind}})["navigatorTree"]["rootItem"])
+    return out
+
+
+class Frame:
+    """Engine view coordinates (u across, v up, mm) -> the Archicad window of that view (metres)."""
+
+    def __init__(self, model, view, shown, margin=150.0):
+        self.view, self.kind = view, view.kind
+        if view.kind == "plan":
+            a = model.angle
+            self.to = lambda u, v: tuple(c / 1000 for c in model.world((u, v)))          # noqa: E731
+            self.dirs = (math.cos(a), math.sin(a)), (-math.sin(a), math.cos(a))
+            return
+        lx, ly = view.look
+        d = (ly, -lx)
+        pts = [q for p in model.parts for f in p["faces"] for lp in f for q in lp]
+        far, near = max(q[0] * lx + q[1] * ly for q in pts), min(q[0] * lx + q[1] * ly for q in pts)
+        w = view.cut if view.kind == "section" else near - 800
+        lo, hi = view.crop or (shown.u0 - margin, shown.u1 + margin)
+        self.line = [tuple(c / 1000 for c in model.world((d[0] * u + lx * w, d[1] * u + ly * w))) for u in (lo, hi)]
+        self.depth = (far - w) / 1000 + .05
+        shift = model.origin[0] * d[0] + model.origin[1] * d[1]
+        self.to = lambda u, v: ((u + shift) / 1000, v / 1000)                           # noqa: E731
+        self.dirs = (1.0, 0.0), (0.0, 1.0)
+
+
+def code(title: str) -> str:
+    """Marker ID prefix from the documentation name: its initials, e.g. "Table Documentation" -> "TD"."""
+    import re
+    words = re.findall(r"[A-Za-z0-9]+", title)
+    return ("".join(w[0] for w in words).upper() or "FDOC")[:5]
+
+
+def own_lc(title: str) -> str:
+    return f"FDOC - {title}" if title else OWN_LC
+
+
+def _own_layers(ac, model, names, extra=()) -> dict[str, dict]:
+    """FDOC's annotation goes on its own layers; its layer combination shows them and the object's layers, nothing else."""
+    want = [n for n in (names["dim_layer"], names["label_layer"], MARKERS) if n.startswith("FDOC - ")]
+    layers = _attr(ac, "Layer")
+    new = [n for n in dict.fromkeys(want) if n not in layers]
+    if new:
+        ac.call("CreateLayers", {"layerDataArray": [{"name": n, "isHidden": False, "isLocked": False, "isWireframe": False,
+                                                     "intersectionGroupNr": 1} for n in new]})
+        layers = _attr(ac, "Layer")
+    if True:                                                  # also the working state of every run: all FDOC touches is visible
+        show = {p.get("layer") for p in model.parts} | {layers[n]["index"] for n in (names["dim_layer"], names["label_layer"], MARKERS) if n in layers} | set(extra)
+        ac.call("CreateLayerCombinations", {"overwriteExisting": True, "layerCombinationDataArray": [{"name": names["working_lc"], "layers": [
+            {"attributeId": a["attributeId"], "isHidden": a["index"] not in show, "isLocked": False, "isWireframe": False,
+             "intersectionGroupNr": 1} for a in layers.values()]}]})
+    return layers
+
+
+def _view_element(ac, fr, view, ref, record, st=None, marker_layer=None):
+    """The Section or Elevation marker on the plan, and its window."""
+    ac.call("ChangeWindow", {"windowType": "FloorPlan"})       # markers can only be made from the plan
+    kind = "Section" if view.kind == "section" else "Elevation"
+    before = {x["databaseId"]["guid"] for x in ac.call("GetDatabases", {"types": [kind]})["databases"]}
+    (a, b) = fr.line
+    res = ac.call(f"Create{kind}s", {f"{kind.lower()}sData": [{
+        "startCoordinate": {"x": a[0], "y": a[1]}, "endCoordinate": {"x": b[0], "y": b[1]}, "depth": fr.depth,
+        "name": view.name, "id": ref, "floorIndex": 0,
+        "details": {"useElementPens": True, "storyHandleAppearance": "None", "horizontalRange": "Limited",
+                    "useUncutSurfaceFill": False,                   # black and white: no coloured surfaces
+                    "markerSize": 4.0, "textSize": (st or {}).get("textHeight", 2.0)}}]})
+    el = [e["elementId"] for e in res["elements"] if "elementId" in e]
+    if not el:
+        raise TapirError(f"{view.name}: {kind} not made: {json.dumps(res)[:300]}")
+    record["elements"] += [x["guid"] for x in el]
+    db = [x for x in ac.call("GetDatabases", {"types": [kind]})["databases"] if x["databaseId"]["guid"] not in before]
+    if len(db) != 1:
+        raise TapirError(f"{view.name}: expected one new {kind} window, found {len(db)}")
+    return el, db[0]["databaseId"], f"{kind}Item"
+
+
+def _saved_view(ac, source_pick, title, names, scale, zoom, record, folder=FOLDER):
+    """A saved view in the FDOC folder with every setting named: nothing on Custom."""
+    tree = _tree(ac, "ViewMap")
+    shelf = next((n for n in tree if n.get("name") == folder and n.get("type") == "FolderItem"), None)
+    if not shelf:
+        ac.api("CreateViewMapFolder", {"folderParameters": {"name": folder}})
+        shelf = next(n for n in _tree(ac, "ViewMap") if n.get("name") == folder and n.get("type") == "FolderItem")
+    src = next(n for n in _tree(ac, "ProjectMap") if source_pick(n))
+    old = {n["navigatorItemId"]["guid"] for n in _tree(ac, "ViewMap") if n.get("name") == title}
+    ac.call("CreateViewsInViewMap", {"viewsData": [{"navigatorItemId": src["navigatorItemId"],
+                                                     "parentNavigatorItemId": shelf["navigatorItemId"], "name": title}]})
+    saved = next(n for n in _tree(ac, "ViewMap") if n.get("name") == title and n["navigatorItemId"]["guid"] not in old)
+    record["saved_view"] = saved["navigatorItemId"]["guid"]
+    got = ac.call("SetViewSettings", {"navigatorItemIdsWithViewSettings": [{"navigatorItemId": saved["navigatorItemId"], "viewSettings": {
+        "modelViewOptions": names["mvo"], "layerCombination": names["layer_combination"],
+        "dimensionStyle": names["units"], "penSetName": names["pen_set"],
+        "graphicOverrideCombination": names["graphic_override"], "drawingScale": scale,
+        "structureDisplay": "EntireStructure", "zoom": zoom, "ignoreSavedZoom": False,   # else Archicad opens it fitted to the model
+        "saveFlags": {"zoom": True, "displayOptions": True, "layers": True, "drawingScale": True,
+                      "dimensions": True, "penSet": True, "structureDisplay": True}}}]})
+    bad = [r for r in got.get("executionResults", []) if not r.get("success")]
+    if bad:
+        raise TapirError(f"{title}: view settings refused: {bad}")
+    return saved["navigatorItemId"]
+
+
+def _dimensions(ac, fr, shown, drawing, st, record, report, name):
+    s, (hx, hy), (vx, vy) = drawing.scale, *fr.dirs
+    dims, want = [], []
+    for way, off, at in drawing.chains:
+        if way == "h":
+            v = shown.v0 + off * s
+            pts, d = [fr.to(u, v) for u in at], {"x": hx, "y": hy}
+        else:
+            u = shown.u0 + off * s
+            pts, d = [fr.to(u, v) for v in at], {"x": vx, "y": vy}
+        dims.append({**st, "referencePoint": {"x": pts[0][0], "y": pts[0][1]}, "direction": d,
+                     "witnessPoints": [{"coordinate": {"x": x, "y": y}} for x, y in pts]})
+        want.append([b - a for a, b in zip(at, at[1:])])
+    if fr.kind != "plan":
+        for px, py in drawing.levels:
+            x, y = fr.to(shown.u0 + px * s, shown.v0 + py * s)
+            p = {"x": x, "y": y}
+            dims.append({**st, "appearance": "Elevation", "elevationOrigin": "ProjectZero",
+                         "elevationMarker": {"arrowFilled": True, "arrowUp": False, "plusSign": False},
+                         "referencePoint": p, "direction": {"x": 0, "y": 1}, "witnessPoints": [{"coordinate": p}]})
+            want.append([y * 1000])
+    if not dims:
+        return
+    out = ac.call("CreateAssociativeDimensions", {"dimensionsData": dims})["elements"]
+    ok = []
+    for i, r in enumerate(out):
+        if "elementId" in r:
+            ok.append((i, r))
+            record["elements"].append(r["elementId"]["guid"])
+        else:
+            report["failed"].append(f"{name}, dimension {i}: {str(r.get('error'))[:160]}")
+    report["dimensions"] += len(ok)
+    if ok:                                                    # every value read back and compared with the model
+        data = ac.call("GetDimensionData", {"elements": [r for _, r in ok]})["dimensionsData"]
+        for (i, _), dd in zip(ok, data):
+            got = [w["dimensionValue"] * 1000 for w in dd.get("witnessPoints", [])]
+            if dims[i].get("appearance") != "Elevation":
+                got = got[1:]
+            if len(got) != len(want[i]) or any(abs(g - w) > .5 for g, w in zip(got, want[i])):
+                report["wrong"].append({"view": name, "shown": [round(g, 1) for g in got], "model": [round(w, 1) for w in want[i]]})
+
+
+def _window(fr, shown, drawing):
+    """The part of the view's window the drawing needs, in metres: object plus dimensions."""
+    s = drawing.scale
+    x0, y0, x1, y1 = drawing.extent
+    a = fr.to(shown.u0 + x0 * s, shown.v0 + y0 * s)
+    b = fr.to(shown.u0 + x1 * s, shown.v0 + y1 * s)
+    return min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])
+
+
+def _sheets(ac, placed, project, manifest, report):
+    """Shelf packing on A4 landscape: rows from the top left; a new sheet when the next view does not fit."""
+    W, H = SHEET
+    pages, x, y, row = [[]], MARGIN, H - MARGIN, 0.0
+    for p in placed:
+        w, h = p["paper"]
+        if w > W - 2 * MARGIN or h + TITLE > H - 2 * MARGIN:
+            report["failed"].append(f"{p['name']}: {w:.0f} x {h:.0f} mm does not fit on A4 at 1:{p['scale']}")
+            continue
+        if x + w > W - MARGIN:
+            x, y, row = MARGIN, y - row - GAP, 0.0
+        if y - h - TITLE < MARGIN:
+            pages.append([])
+            x, y, row = MARGIN, H - MARGIN, 0.0
+        pages[-1].append((p, x, y - h))
+        x, row = x + w + GAP, max(row, h + TITLE)
+    pages = [q for q in pages if q]
+    manifest["placed"] = [{"name": p["name"], "paper": [round(c, 1) for c in p["paper"]], "page": k + 1, "at": [round(x), round(y)]}
+                          for k, page in enumerate(pages) for p, x, y in page]
+    have = {d["databaseId"]["guid"] for d in ac.call("GetDatabases", {"types": ["Layout"]})["databases"]}
+    old = [g for g in manifest.get("layouts", []) if g in have]
+    master = "FDOC A4 blank"
+    for k, page in enumerate(pages):
+        if k < len(old):
+            db = {"guid": old[k]}
+        else:
+            res = ac.call("CreateLayout", {"layoutsData": [{"layoutName": f"{project} FDOC {k + 1}", "masterLayoutName": master,
+                                                            "paperWidth": W, "paperHeight": H, "position": "last",       # paper in mm
+                                                            "layoutParameters": {"horizontalSize": W, "verticalSize": H,
+                                                                                 "leftMargin": 0, "topMargin": 0, "rightMargin": 0, "bottomMargin": 0}}]})
+            got = res["databases"][0]
+            if "databaseId" not in got:
+                raise TapirError(f"layout not made: {json.dumps(res)[:300]}")
+            db = got["databaseId"]
+            manifest.setdefault("layouts", []).append(db["guid"])
+        data = []
+        for p, lx, ly in page:
+            mx0, my0, mx1, my1 = p["window"]
+            s, L = p["scale"], (lx / 1000, ly / 1000)
+            cw, ch = (mx1 - mx0) / s, (my1 - my0) / s
+            pos = (L[0] - mx0 / s, L[1] - my0 / s)            # where the view's model origin sits on the sheet
+            data.append({"navigatorItemId": p["saved"], "layoutDatabaseId": db, "name": p["name"],
+                         "position": {"x": pos[0], "y": pos[1]},        # Archicad keeps it as sent (BANCEUY, AC30)
+                         "clipPolygon": [{"x": L[0], "y": L[1]}, {"x": L[0] + cw, "y": L[1]},
+                                         {"x": L[0] + cw, "y": L[1] + ch}, {"x": L[0], "y": L[1] + ch}]})
+        made = ac.call("CreateDrawings", {"drawingsData": data})["elements"]
+        for i, r in enumerate(made):
+            if "elementId" in r:
+                manifest["drawings"].append(r["elementId"]["guid"])
+            else:
+                report["failed"].append(f"drawing {page[i][0]['name']}: {str(r.get('error'))[:160]}")
+    if manifest["drawings"]:                                  # black and white on the sheet
+        ac.call("SetDetailsOfElements", {"elementsWithDetails": [{"elementId": {"guid": g}, "details": {
+            "typeSpecificDetails": {"colorMode": "BlackAndWhite", "titleLibraryPartIndex": 0}}} for g in manifest["drawings"]]})
+    report["sheets"] = len(pages)
+    spare = manifest.get("layouts", [])[len(pages):]
+    if spare:                                                 # sheets a longer run made and this one does not need
+        names = [s.get("layoutName", "") for s in ac.call("GetLayoutSettings", {"layoutDatabaseIds": [
+            {"databaseId": {"guid": g}} for g in spare]})["layoutSettings"]]
+        items = [n for n in _tree(ac, "LayoutBook") if n.get("type") == "LayoutItem"
+                 and any(x and (x == n.get("name") or x.endswith(" " + str(n.get("name")))) for x in names)]
+        if items:
+            ac.call("DeleteNavigatorItems", {"navigatorItemIds": [{"navigatorItemId": n["navigatorItemId"]} for n in items]})
+        manifest["layouts"] = manifest["layouts"][:len(pages)]
+
+
+def _manifest_path(project: str, model, title="") -> Path:
+    key = hashlib.sha1((title + "|" + "".join(sorted(p["guid"] for p in model.parts))).encode()).hexdigest()[:10]
+    return MANIFESTS / f"{project}-{key}.json"
+
+
+def _same_object(project: str, model, title="") -> list[Path]:
+    """Records of earlier runs on this object. The selection can gain or lose a part between runs (a group, a click),
+    so a record counts as the same object when most of its parts are still selected, or most selected parts were in it."""
+    now, out = {p["guid"] for p in model.parts}, []
+    for f in MANIFESTS.glob(f"{project}-*.json"):
+        try:
+            m = json.loads(f.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if m.get("title", "") != title:                       # another named set of this object: never touched
+            continue
+        was = set(m.get("object", []))
+        if was and len(was & now) >= .5 * min(len(was), len(now)):
+            out.append(f)
+    return out
+
+
+def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=lambda t: None, sheets=False,
+             title: str = "") -> dict:
+    """todo: [(view, shown, drawing)]. The views and their saved views always; A4 sheets only with `sheets`.
+    `title` names the set: its View Map folder, its marker IDs and its layer combination. A new title makes a new set
+    and leaves the older ones alone; the same title on the same object replaces its own set.
+    Returns a report; the manifest is saved after every step."""
+    title = title.strip()
+    names = {**names, "working_lc": own_lc(title)}
+    if names["layer_combination"] == OWN_LC:
+        names["layer_combination"] = names["working_lc"]
+    t0, path = time.time(), _manifest_path(project, model, title)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    earlier = _same_object(project, model, title)
+    manifest = {"project": project, "title": title, "views": {}, "drawings": [], "layouts": []}
+    for f in earlier:                                         # all of them: one run must not leave another's views behind
+        m = json.loads(f.read_text("utf-8"))
+        for k in ("drawings", "layouts", "leftover"):
+            manifest.setdefault(k, []).extend(m.get(k, []))
+        for n, v in m.get("views", {}).items():
+            manifest["views"][f"{f.stem}/{n}"] = v
+    manifest["object"] = [p["guid"] for p in model.parts]
+    report = {"views": 0, "dimensions": 0, "failed": [], "wrong": [], "sheets": 0, "manifest": str(path)}
+    # Archicad treats an element on a hidden layer as locked: it can neither delete it nor move it to another layer.
+    # So a run works in FDOC's own layer combination, places markers straight on FDOC's marker layer, and puts back
+    # the user's layer combination and tool defaults at the end.
+    layers = _own_layers(ac, model, names)
+    if names["dim_layer"] not in layers:
+        raise TapirError(f"the layer {names['dim_layer']!r} is not in this project")
+    ac.call("ChangeWindow", {"windowType": "FloorPlan", "storyIndex": 0})
+    was_lc = ac.call("GetCurrentLayerCombination", {}).get("layerCombinationId")
+    own = _attr(ac, "LayerCombination").get(names["working_lc"])
+    if own:
+        ac.call("ActivateLayerCombination", {"attributeId": own["attributeId"]})
+    kinds = ["CutPlane", "Elevation"]
+    was_def = [d for d in ac.call("GetLayerOfElementDefaults", {"elementTypes": kinds})["layersOfElementDefaults"] if "layerId" in d]
+    if MARKERS in layers:
+        ac.call("SetLayerOfElementDefaults", {"layersOfElementDefaults": [
+            {"elementType": k, "layerId": layers[MARKERS]["attributeId"]} for k in kinds]})
+
+    def put_back():
+        ac.call("ChangeWindow", {"windowType": "FloorPlan", "storyIndex": 0})
+        if was_def:
+            ac.call("SetLayerOfElementDefaults", {"layersOfElementDefaults": [
+                {"elementType": d["elementType"], "layerId": d["layerId"]} for d in was_def]})
+        if was_lc:
+            ac.call("ActivateLayerCombination", {"attributeId": was_lc})
+    gone = manifest.get("drawings", []) + manifest.get("leftover", []) + [g for v in manifest.get("views", {}).values() for g in v.get("elements", [])]
+    manifest["leftover"] = []                                 # what fails to go stays here, for the next run
+    # never DeleteNavigatorItems on a saved view and then its marker: that crashed Archicad 30 (GAPS 12)
+    if gone:                                                  # only what the last run made, a kind at a time (GAPS 12)
+        tell("Removing what FDOC drew last time...")
+        have = {d["elementId"]["guid"]: d.get("type") for d in
+                [{"elementId": {"guid": g}, **x} for g, x in zip(gone, ac.call("GetDetailsOfElements", {
+                    "elements": [{"elementId": {"guid": g}} for g in gone]})["detailsOfElements"])] if "error" not in d}
+        hid = {x.get("layerIndex") for x in ac.call("GetDetailsOfElements", {"elements": [{"elementId": {"guid": g}} for g in have]})["detailsOfElements"]}
+        _own_layers(ac, model, names, hid)                    # for a moment also the layers of what goes
+        ac.call("ActivateLayerCombination", {"attributeId": own["attributeId"]})
+        for kinds in (("Drawing",), ("Dimension",), None):
+            some = [g for g, t in have.items() if (t in kinds if kinds else t not in ("Drawing", "Dimension"))]
+            if some:
+                ids = [{"elementId": {"guid": g}} for g in some]
+                ac.call("UnlockElements", {"elements": ids})          # Archicad locks new markers
+                res = ac.call("DeleteElements", {"elements": ids}).get("executionResults", [])
+                stuck = [(g, r) for g, r in zip(some, res) if not r.get("success")]
+                manifest["leftover"] += [g for g, _ in stuck]
+                report["failed"] += [f"not removed from the last run: {g[:8]}: {r.get('error', {}).get('message', '')[:120]}" for g, r in stuck]
+                time.sleep(1)
+        _own_layers(ac, model, names)
+        ac.call("ActivateLayerCombination", {"attributeId": own["attributeId"]})
+    left = {n["navigatorItemId"]["guid"] for n in _tree(ac, "ViewMap")}
+    plans = [{"navigatorItemId": {"guid": v["saved_view"]}} for v in manifest.get("views", {}).values()
+             if v.get("saved_view") in left]
+    if plans:                                                 # after the markers (GAPS 12): a plan has none, and a marker
+        # does not always take its saved view along (test.pln, AC30, 2026-12-21)
+        try:
+            ac.call("DeleteNavigatorItems", {"navigatorItemIds": plans})
+        except TapirError:
+            pass
+    manifest["views"], manifest["drawings"] = {}, []
+    save = lambda: path.write_text(json.dumps(manifest, indent=1), "utf-8")                    # noqa: E731
+    save()
+    for f in earlier:
+        if f != path:
+            f.unlink()
+    look_ = {**st, "layerIndex": layers[names["dim_layer"]]["index"]}
+    letters = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    placed = []
+    try:
+        for view, shown, drawing in todo:
+            tell(f"Drawing {view.name}...")
+            rec = manifest["views"][view.name] = {"kind": view.kind, "elements": []}
+            fr = Frame(model, view, shown)
+            win = _window(fr, shown, drawing)
+            pad = .1 * max(win[2] - win[0], win[3] - win[1])
+            zoom = {"xMin": win[0] - pad, "yMin": win[1] - pad, "xMax": win[2] + pad, "yMax": win[3] + pad}
+            ref = f"{code(title)}-{next(letters)}" if title else f"FDOC {next(letters)}"
+            if view.kind == "plan":
+                story = view.story if view.story is not None else 0
+                ac.call("ChangeWindow", {"windowType": "FloorPlan", "storyIndex": story})
+                prefix = f"{story}."
+                saved = _saved_view(ac, lambda n: n.get("type") == "StoryItem" and n.get("prefix") == prefix,
+                                    f"{ref} {view.name}", names, drawing.scale, zoom, rec, title or FOLDER)
+                ac.call("ChangeWindow", {"windowType": "FloorPlan", "storyIndex": story})
+            else:
+                el, db, item = _view_element(ac, fr, view, ref, rec, st, layers.get(MARKERS, {}).get("index"))
+                save()
+                saved = _saved_view(ac, lambda n: n.get("type") == item and n.get("prefix") == ref,
+                                    view.name, names, drawing.scale, zoom, rec, title or FOLDER)   # Archicad shows the marker ID before it
+                ac.call("ChangeWindow", {"databaseId": db})
+            save()
+            _dimensions(ac, fr, shown, drawing, look_, rec, report, view.name)
+            save()
+            report["views"] += 1
+            placed.append({"name": view.name, "saved": saved, "scale": drawing.scale, "window": win,
+                           "paper": ((win[2] - win[0]) * 1000 / drawing.scale, (win[3] - win[1]) * 1000 / drawing.scale)})
+        if sheets:
+            tell("Putting the views on A4 sheets...")
+            _sheets(ac, placed, project, manifest, report)
+    finally:
+        save()
+        put_back()
+    report["seconds"] = round(time.time() - t0, 1)
+    return report

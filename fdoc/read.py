@@ -44,7 +44,7 @@ def parts(ac: Tapir, ids: list[dict]) -> list[dict]:
                 prof = _find(d.get("details"), "profileId") if not m else None
                 if prof:
                     made_of.setdefault(prof["guid"], []).append(len(out))
-                out.append({"guid": e["elementId"]["guid"], "id": d.get("id", ""), "type": d.get("type", ""),
+                out.append({"guid": e["elementId"]["guid"], "id": d.get("id", ""), "type": d.get("type", ""), "layer": d.get("layerIndex"), "floor": d.get("floorIndex"),
                             "material": names.get(m.get("guid"), ""), "faces": faces})
     if made_of:
         got = ac.call("GetProfiles", {"attributeIds": [{"attributeId": {"guid": g}} for g in made_of]})["profiles"]
@@ -70,7 +70,34 @@ def styles(ac: Tapir) -> dict:
         "graphic_override": [c["name"] for c in ac.call("GetGraphicOverrideCombinations")["graphicOverrideCombinations"]],
         "mvo": [o["name"] for o in ac.call("GetModelViewOptions")["modelViewOptions"]],
         "pen_set": att("PenTable"),
+        "stories": [{"index": q["index"], "name": q.get("name", ""), "level": q["level"] * 1000}
+                    for q in ac.call("GetStories")["stories"]],
+        "cut_plane": _cut_plane(ac),
+        **_layer_shows(ac),
     }
+
+
+def _layer_shows(ac: Tapir) -> dict:
+    """Which layers each layer combination shows, to pick one that shows the selection and its annotation."""
+    try:
+        layers = ac.call("GetAttributesByType", {"attributeType": "Layer"})["attributes"]
+        lcs = ac.call("GetAttributesByType", {"attributeType": "LayerCombination"})["attributes"]
+        got = ac.call("GetLayerCombinations", {"attributes": [{"attributeId": a["attributeId"]} for a in lcs]})["layerCombinations"]
+    except TapirError:
+        return {}
+    by = {a["attributeId"]["guid"]: a["name"] for a in layers}
+    return {"layer_names": {str(a["index"]): a["name"] for a in layers},
+            "layer_shows": {c["layerCombination"]["name"]: [by.get(q["attributeId"]["guid"], "") for q in c["layerCombination"]["layers"]
+                                                           if not q.get("isHidden")] for c in got if "layerCombination" in c}}
+
+
+def _cut_plane(ac: Tapir) -> dict:
+    """Archicad's floor plan cut plane, in mm: the cut height above each story, and how far under it a plan shows."""
+    try:
+        c = ac.call("GetProjectPreferences", {"preferenceTypes": ["FloorPlanCutPlane"]})["floorPlanCutPlane"]
+        return {"cut": c["cutPlaneHeight"] * 1000, "below": -c["bottomLevel"]["offset"] * 1000 if not c["bottomLevel"]["relativeStory"] else 0.0}
+    except (TapirError, KeyError, TypeError):
+        return {"cut": 1100.0, "below": 0.0}
 
 
 def selection(ac: Tapir) -> list[dict]:

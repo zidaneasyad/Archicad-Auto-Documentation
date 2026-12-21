@@ -10,7 +10,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
 
-from . import arrange, read
+from . import arrange, draw, read
 from .frame import SIDES, Model, Shown, View
 from .tapir import Tapir
 
@@ -20,12 +20,12 @@ TONES = (("glass", "#D9E8EC"), ("water", "#E9E9E9"), ("steel", "#A8A8A8"), ("met
          ("ply", "#E6DED8"), ("wood", "#E6DED8"), ("timber", "#E6DED8"), ("cladding", "#E9E3DA"))
 CUT = {"#D9E8EC": "#A9CBD4", "#E9E9E9": "#CFCFCF", "#A8A8A8": "#848484", "#F2EEE0": "#DCD3BC", "#E6DED8": "#C0AFA2",
        "#E9E3DA": "#C9BCA8", "#EEEEEC": "#CFCFCA"}
-SCALES = ("1:2", "1:5", "1:10", "1:20", "1:25", "1:50")
+SCALES = ("1:2", "1:5", "1:10", "1:20", "1:25", "1:50", "1:100", "1:200")
 TEXTS = read.SAMPLES.parent / "labels"
 SETTINGS = read.SAMPLES.parent / "settings.json"                        # last choices; used again when the project has them
 WANT = {"dimension": ("Dimension",), "radial": ("Rad. Dimension",), "angle": ("Angle Dimension",), "level": ("Elevation Dimension", "Dimension"), "label": ("Label - Text", "Label"),
-        "units": ("Plain Millimeter",), "dim_layer": ("Dimensioning - Detail",), "label_layer": ("Annotation - Label",),
-        "layer_combination": ("FDOC - Furniture",), "graphic_override": ("FDOC - Furniture Detail",),
+        "units": ("Plain Millimeter",), "dim_layer": ("FDOC - Dimensions",), "label_layer": ("FDOC - Labels",),
+        "layer_combination": ("FDOC - Object",), "graphic_override": ("FDOC - Furniture Detail",),
         "mvo": ("05 Sections and Elevations",), "pen_set": ("05 Detailing",)}
 
 
@@ -33,6 +33,15 @@ def tone(material):
     m = material.lower()
     return next((c for k, c in TONES if k in m), "#EEEEEC")
 
+
+
+def _doc_name(parts) -> str:
+    """A name for the documentation set: what the parts' element IDs share (N3DR-WTABLE2-G00-003 -> WTABLE2), else "Object"."""
+    import os, re
+    ids = [p.get("id") or "" for p in parts]
+    common = os.path.commonprefix(ids) if ids and all(ids) else ""
+    words = [w for w in re.split(r"[-_ .]+", common) if len(w) > 2 and not re.fullmatch(r"[A-Z]?\d+", w)]
+    return f"{words[-1] if words else 'Object'} Documentation"
 
 class App:
     def __init__(self, root: tk.Tk, port: int | None = None):
@@ -109,8 +118,9 @@ class App:
         return self.widths[text] * self.text_mm()
 
     def _vars(self):
-        self.v = {k: tk.StringVar() for k in (*WANT, "scale", "text", "pen", "around", "round")}
+        self.v = {k: tk.StringVar() for k in (*WANT, "scale", "text", "pen", "around", "round", "per_story", "sheets", "doc_name")}
         self.v["round"].set("1")
+        self.v["per_story"].set("1")
         self.v["around"].set("0")
         self.v["scale"].set("1:10")
         self.v["text"].set("2.0")
@@ -165,10 +175,14 @@ class App:
         self.result = tk.Label(bar, font=self.f["bb"], bg=C["bg"], fg=C["muted"], anchor="w")
         self.result.pack(side="left")
         self.more = self.button(bar, "Show notes", self._list, small=True)
-        self.draw_btn = self.button(bar, "Draw in Archicad", lambda: None, main=True)
-        self.draw_btn.configure(state="disabled", bg=C["line"], highlightbackground=C["line"], cursor="arrow")
+        self.draw_btn = self.button(bar, "Draw in Archicad", self.draw_all, main=True)
         self.draw_btn.pack(side="right")
-        tk.Label(bar, text="Prototype: drawing is not connected yet", font=self.f["s"], bg=C["bg"], fg=C["muted"]).pack(side="right", padx=10)
+        tk.Entry(bar, textvariable=self.v["doc_name"], width=26, font=self.f["b"], relief="flat", bg=C["card"], fg=C["text"],
+                 highlightthickness=1, highlightbackground=C["line"], highlightcolor=C["accent"]).pack(side="right", padx=(0, 8), ipady=4)
+        tk.Label(bar, text="View Map folder", font=self.f["s"], bg=C["bg"], fg=C["muted"]).pack(side="right", padx=(10, 6))
+        self.draw_note = tk.Label(bar, text="", font=self.f["s"], bg=C["bg"], fg=C["muted"])
+        self.draw_note.pack(side="right", padx=10)
+        self._draw_ready()
 
     def _stage(self, body):
         left = tk.Frame(body, bg=C["card"], highlightthickness=1, highlightbackground=C["line"])
@@ -233,6 +247,8 @@ class App:
         self.button(add, "Turn front", self.turn_front, small=True).pack(side="right")
         self.check(vw, "Show surroundings behind the furniture", self.v["around"], self._around_changed).pack(
             side="bottom", anchor="w", pady=(8, 0))
+        self.check(vw, "A plan for each story", self.v["per_story"], self._plans_changed).pack(side="bottom", anchor="w", pady=(8, 0))
+        self.check(vw, "Also put the views on A4 sheets", self.v["sheets"], None).pack(side="bottom", anchor="w", pady=(8, 0))
         self.view_list = self.scroller(vw)
         lt = self.card(self.pages["Label texts"], "Label texts", expand=True)
         tk.Label(lt, text="Materials come from the model. Type what a part is for and it is written inside that part, or beside it "
@@ -344,7 +360,8 @@ class App:
 
         def done(r):
             self.load(*r, f"Project {name}")
-            self.live = port
+            self.live, self.live_name = port, name
+            self._draw_ready()
         self._bg(work, done)
 
     def _around_changed(self):
@@ -376,20 +393,26 @@ class App:
     def load(self, parts, styles, around, source, turn=None):
         self.parts, self.styles, self.source, self.around, self.live, self.back = parts, styles, source, around, None, {}
         self.model = Model(parts, turn, around)
+        self.v["doc_name"].set(_doc_name(parts))
         self.loading = True                                   # filling the lists is not a choice of the user
         for key, b in self.combos:
             names = styles.get(b.source, [])
+            if styles.get("layer_shows") is not None:          # FDOC's own, made when drawing if the project has none yet
+                own = {"layer_combination": "FDOC - Object", "dim_layer": "FDOC - Dimensions", "label_layer": "FDOC - Labels"}.get(key)
+                names = [own] + [n for n in names if n != own] if own else names
             b.configure(values=names)
             if self.v[key].get() not in names:
-                self.v[key].set(next((w for w in WANT[key] if w in names), names[0] if names else ""))
+                pick = next((w for w in WANT[key] if w in names), None)
+                if not pick and key == "layer_combination" and styles.get("layer_shows"):
+                    pick = self._best_layers(names, styles)
+                self.v[key].set(pick or (names[0] if names else ""))
         self.loading = False
         self.views = [View(n, "elevation", d) for n, d in SIDES.items()]
         (w, d, _), m = self.model.size, .07 * max(self.model.size[:2])
         x, y = self.model.suggest_cut(0), self.model.suggest_cut(1)
         self.views += [View.by_line("Section A", "section", (-m, y), (w + m, y), 1),
                        View.by_line("Section B", "section", (x, -m), (x, d + m), -1)]
-        h = self.model.plan_cut()
-        self.views.append(View("Plan", "plan", cut=h and -h))
+        self.views += self._plan_views()
         self.picked = self.sketch = None
         self.shown, self.tab = {}, "Top"
         self._unit_cuts()
@@ -398,6 +421,80 @@ class App:
         self._size_line()
         self._view_rows()
         self.refresh()
+        self._draw_ready()
+
+    def _best_layers(self, names, styles):
+        """The project's own layer combination that shows most of the selection, and the dimension and label layers."""
+        on = {n: set(styles["layer_shows"].get(n, ())) for n in names}
+        mine = [styles["layer_names"].get(str(p.get("layer")), "") for p in self.parts]
+
+        def score(n):
+            return sum(q in on[n] for q in mine) + len(mine) * ((self.v["dim_layer"].get() in on[n]) + .5 * (self.v["label_layer"].get() in on[n]))
+        return max(names, key=score)
+
+    def _plan_views(self):
+        """One plan, or with "A plan for each story" one per story the object reaches into, cut like Archicad cuts it."""
+        cp = self.styles.get("cut_plane") or {"cut": 1100.0, "below": 0.0}
+        found = self.model.story_plans(self.styles.get("stories") or [], cp["cut"], cp["below"])
+        if self.v["per_story"].get() != "1" or len(found) < 2:
+            h = self.model.plan_cut()
+            return [View("Plan", "plan", cut=h and -h)]
+        out, seen = [], set()
+        for name, i, h, floor in found:
+            n = f"Plan {name}" if f"Plan {name}" not in seen else f"Plan {name} {i}"
+            seen.add(n)
+            v = View(n, "plan", cut=h and -h)
+            v.story, v.floor, v.only = i, floor, self.model.on_story(i, h)
+            out.append(v)
+        return out
+
+    def _plans_changed(self):
+        if not self.model:
+            return
+        self.views = [v for v in self.views if v.kind != "plan" or v.parent] + self._plan_views()
+        if self.tab not in [v.name for v in self.views]:
+            self.tab = "Top"
+        self._view_rows()
+        self.refresh()
+
+    def _draw_ready(self):
+        ok = bool(self.model and getattr(self, "live", None))
+        self.draw_btn.configure(state="normal" if ok else "disabled", bg=C["accent"] if ok else C["line"],
+                                highlightbackground=C["accent"] if ok else C["line"], cursor="hand2" if ok else "arrow")
+        if not getattr(self, "drawing", False):
+            self.draw_note.configure(text="" if ok else "Read a selection to draw it in Archicad", fg=C["muted"])
+
+    def draw_all(self):
+        """Every view that is on goes into Archicad: its Section, Elevation or story plan, a saved view, the dimensions,
+        then the views on A4 sheets. A second run replaces what the first one made, and nothing else."""
+        if not (self.model and self.live) or getattr(self, "drawing", False):
+            return
+        port, name = self.live, self.live_name
+        todo = [(v, *self.drawn[v.name]) for v in self.views if v.on and v.name in self.drawn and not v.parent]
+        names = {k: self.v[k].get() for k in ("layer_combination", "graphic_override", "mvo", "pen_set", "units", "dim_layer", "label_layer")}
+        look = draw.look(self.text_mm(), int(self.v["pen"].get() or 1))
+        sheets = self.v["sheets"].get() == "1"                # read here: tkinter values only on the main thread
+        title = self.v["doc_name"].get().strip() or _doc_name(self.parts)
+        self.drawing = True
+        self.draw_note.configure(text=f"Drawing {len(todo)} views in {name}...", fg=C["muted"])
+        tell = lambda t: self.inbox.put((lambda _: self.draw_note.configure(text=t), None, None))   # noqa: E731
+
+        def done(r):
+            self.drawing = False
+            bad = r["failed"] + [f"{w['view']}: shown {w['shown']} model {w['model']}" for w in r["wrong"]]
+            where = f" on {r['sheets']} A4 sheets" if r["sheets"] else ""
+            self.draw_note.configure(text=f"{r['dimensions']} dimensions in {r['views']} views{where}, "
+                                     + (f"{len(bad)} problems (Show notes)" if bad else "all equal to the model"),
+                                     fg=C["bad"] if bad else C["ok"])
+            self.draw_problems = bad
+
+        def work():
+            try:
+                return draw.draw_all(Tapir(port=port, timeout=180), self.model, todo, names, look, name, tell,
+                                     sheets=sheets, title=title)
+            finally:
+                self.drawing = False
+        self._bg(work, done)
 
     def _unit_cuts(self, most=2):
         """Units beside each other each get a section: shelves and drawers only show when the cut goes through them."""
@@ -410,7 +507,8 @@ class App:
             if most and not any(u0 < x < u1 for x in have):
                 x, most = self.model.suggest_cut(0, u0, u1), most - 1
                 names = (f"Section {c}" for c in "CDEFG")
-                self.views.insert(-1, View.by_line(self._free(names), "section", (x, -m), (x, self.model.size[1] + m), -1))
+                at = next(i for i, q in enumerate(self.views) if q.kind == "plan")
+                self.views.insert(at, View.by_line(self._free(names), "section", (x, -m), (x, self.model.size[1] + m), -1))
 
     # ---- views ------------------------------------------------------------------------------------------------
     def _view_rows(self):
@@ -684,6 +782,10 @@ class App:
             for x in d.clashes:
                 t.insert("end", f"Overlap: {x}\n", "bad")
             t.insert("end", "".join(f"{x[0].upper() + x[1:]}\n" for x in d.left_out) or ("" if d.clashes else "Nothing left out\n"))
+        if getattr(self, "draw_problems", None):
+            t.insert("end", "Drawn in Archicad\n", "h")
+            for x in self.draw_problems:
+                t.insert("end", x + "\n", "bad")
         t.configure(state="disabled")
 
     # ---- painting ---------------------------------------------------------------------------------------------
