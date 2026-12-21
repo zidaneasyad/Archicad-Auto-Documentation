@@ -311,7 +311,8 @@ def _labels(ac, fr, shown, drawing, st, model, record, report, name):
     for lab in drawing.labels:
         lead = "dot" in lab
         right = not lead or lab["end"][0] >= lab["dot"][0]
-        one = {"labelClass": "Text", "text": lab["text"], "parentElementId": {"guid": model.parts[lab["part"]]["guid"]},
+        one = {"labelClass": "Text", "textWay": "Horizontal",   # always level, never along the part
+               "text": lab["text"], "parentElementId": {"guid": model.parts[lab["part"]]["guid"]},
                "style": {"fontName": st.get("textStyle", {}).get("fontName", "Arial Narrow"), "height": st.get("textHeight", 2.8),   # as the preview
                          "penIndex": pen,
                          **({"anchor": "LeftMiddle" if right else "RightMiddle"} if lead else {})},   # no leader: Archicad places it
@@ -436,11 +437,45 @@ def _same_object(project: str, model, title="") -> list[Path]:
     return out
 
 
+def _isos(ac, model, todo, isos, title, letters, st, names, manifest, report, save, tell):
+    """The isometric 3D Documents, annotated with the overall sizes and the Front view's labels."""
+    from . import iso
+    old = manifest.get("documents3d", [])
+    dbs = ac.call("GetDatabases", {"types": ["DocumentFrom3D"]})["databases"]
+    there, taken = {d["databaseId"]["guid"] for d in dbs}, {d.get("referenceId") for d in dbs}
+    report["delete_by_hand"] = [f"{d['ref']} {d['name']}" for d in old if d["db"] in there]   # no API deletes one (GAPS 17)
+    manifest["documents3d"] = [d for d in old if d["db"] in there]
+    if not iso.surfer_loaded():
+        report["failed"].append("isometric views skipped: Dialog Surfer is not loaded in Archicad")
+        return
+    front = next((d for v, _, d in todo if v.name == "Front"), None) or next((d for v, _, d in todo if v.kind == "elevation"), None)
+    labels = [(lab["part"], lab["text"]) for lab in (front.labels if front else [])]
+    scale = front.scale if front else todo[0][2].scale
+    for j, (name, az) in enumerate(isos):
+        tell(f"Drawing {name} ({j + 1} of {len(isos)})...", .9 + .05 * j / len(isos))
+        rec = manifest["views"][name] = {"kind": "iso", "elements": []}
+        ref = f"{code(title)}-{next(letters)}" if title else f"FDOC {next(letters)}"
+        while ref in taken:                                   # an old 3D Document that could not be deleted keeps its ID
+            ref = f"{code(title)}-{next(letters)}" if title else f"FDOC {next(letters)}"
+        doc = iso.make_document(ac, manifest["object"], math.degrees(model.angle) + az, ref, name)
+        manifest["documents3d"].append({"ref": ref, "name": name, "db": doc["databaseId"]["guid"]})
+        save()
+        ac.call("ChangeWindow", {"databaseId": doc["databaseId"]})
+        win = iso.annotate(ac, model, iso.Projection(model, doc["matrix"]), st, labels, scale, rec, report, name)
+        pad = .1 * max(win[2] - win[0], win[3] - win[1])
+        zoom = {"xMin": win[0] - pad, "yMin": win[1] - pad, "xMax": win[2] + pad, "yMax": win[3] + pad}
+        _saved_view(ac, lambda n: n.get("navigatorItemId", {}).get("guid") == doc["navigatorItemId"]["guid"],
+                    name, names, scale, zoom, rec, title or FOLDER)
+        save()
+        report["views"] += 1
+
+
 def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=lambda t, p=None: None, sheets=False,
-             title: str = "") -> dict:
+             title: str = "", isos=()) -> dict:
     """todo: [(view, shown, drawing)]. The views and their saved views always; A4 sheets only with `sheets`.
     `title` names the set: its View Map folder, its marker IDs and its layer combination. A new title makes a new set
     and leaves the older ones alone; the same title on the same object replaces its own set.
+    `isos`: [(name, azimuth from the object's front)], isometric 3D Documents made with Dialog Surfer (fdoc/iso.py).
     Returns a report; the manifest is saved after every step."""
     title = title.strip()
     # FDOC's views always use its own layer combination and override (one each per project), whatever the window held
@@ -452,7 +487,7 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
     manifest = {"project": project, "title": title, "views": {}, "drawings": [], "layouts": []}
     for f in earlier:                                         # all of them: one run must not leave another's views behind
         m = json.loads(f.read_text("utf-8"))
-        for k in ("drawings", "layouts", "leftover"):
+        for k in ("drawings", "layouts", "leftover", "documents3d"):
             manifest.setdefault(k, []).extend(m.get(k, []))
         for n, v in m.get("views", {}).items():
             manifest["views"][f"{f.stem}/{n}"] = v
@@ -573,6 +608,8 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
             report["views"] += 1
             placed.append({"name": view.name, "saved": saved, "scale": drawing.scale, "window": win,
                            "paper": ((win[2] - win[0]) * 1000 / drawing.scale, (win[3] - win[1]) * 1000 / drawing.scale)})
+        if isos:
+            _isos(ac, model, todo, isos, title, letters, look_, names, manifest, report, save, tell)
         if sheets:
             tell("Putting the views on A4 sheets...", .95)
             _sheets(ac, placed, project, manifest, report)

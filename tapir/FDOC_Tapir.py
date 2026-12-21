@@ -1976,7 +1976,8 @@ def _labels(ac, fr, shown, drawing, st, model, record, report, name):
     for lab in drawing.labels:
         lead = "dot" in lab
         right = not lead or lab["end"][0] >= lab["dot"][0]
-        one = {"labelClass": "Text", "text": lab["text"], "parentElementId": {"guid": model.parts[lab["part"]]["guid"]},
+        one = {"labelClass": "Text", "textWay": "Horizontal",   # always level, never along the part
+               "text": lab["text"], "parentElementId": {"guid": model.parts[lab["part"]]["guid"]},
                "style": {"fontName": st.get("textStyle", {}).get("fontName", "Arial Narrow"), "height": st.get("textHeight", 2.8),   # as the preview
                          "penIndex": pen,
                          **({"anchor": "LeftMiddle" if right else "RightMiddle"} if lead else {})},   # no leader: Archicad places it
@@ -2101,11 +2102,45 @@ def _same_object(project: str, model, title="") -> list[Path]:
     return out
 
 
+def _isos(ac, model, todo, isos, title, letters, st, names, manifest, report, save, tell):
+    """The isometric 3D Documents, annotated with the overall sizes and the Front view's labels."""
+    from . import iso
+    old = manifest.get("documents3d", [])
+    dbs = ac.call("GetDatabases", {"types": ["DocumentFrom3D"]})["databases"]
+    there, taken = {d["databaseId"]["guid"] for d in dbs}, {d.get("referenceId") for d in dbs}
+    report["delete_by_hand"] = [f"{d['ref']} {d['name']}" for d in old if d["db"] in there]   # no API deletes one (GAPS 17)
+    manifest["documents3d"] = [d for d in old if d["db"] in there]
+    if not iso.surfer_loaded():
+        report["failed"].append("isometric views skipped: Dialog Surfer is not loaded in Archicad")
+        return
+    front = next((d for v, _, d in todo if v.name == "Front"), None) or next((d for v, _, d in todo if v.kind == "elevation"), None)
+    labels = [(lab["part"], lab["text"]) for lab in (front.labels if front else [])]
+    scale = front.scale if front else todo[0][2].scale
+    for j, (name, az) in enumerate(isos):
+        tell(f"Drawing {name} ({j + 1} of {len(isos)})...", .9 + .05 * j / len(isos))
+        rec = manifest["views"][name] = {"kind": "iso", "elements": []}
+        ref = f"{code(title)}-{next(letters)}" if title else f"FDOC {next(letters)}"
+        while ref in taken:                                   # an old 3D Document that could not be deleted keeps its ID
+            ref = f"{code(title)}-{next(letters)}" if title else f"FDOC {next(letters)}"
+        doc = iso.make_document(ac, manifest["object"], math.degrees(model.angle) + az, ref, name)
+        manifest["documents3d"].append({"ref": ref, "name": name, "db": doc["databaseId"]["guid"]})
+        save()
+        ac.call("ChangeWindow", {"databaseId": doc["databaseId"]})
+        win = iso.annotate(ac, model, iso.Projection(model, doc["matrix"]), st, labels, scale, rec, report, name)
+        pad = .1 * max(win[2] - win[0], win[3] - win[1])
+        zoom = {"xMin": win[0] - pad, "yMin": win[1] - pad, "xMax": win[2] + pad, "yMax": win[3] + pad}
+        _saved_view(ac, lambda n: n.get("navigatorItemId", {}).get("guid") == doc["navigatorItemId"]["guid"],
+                    name, names, scale, zoom, rec, title or FOLDER)
+        save()
+        report["views"] += 1
+
+
 def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=lambda t, p=None: None, sheets=False,
-             title: str = "") -> dict:
+             title: str = "", isos=()) -> dict:
     """todo: [(view, shown, drawing)]. The views and their saved views always; A4 sheets only with `sheets`.
     `title` names the set: its View Map folder, its marker IDs and its layer combination. A new title makes a new set
     and leaves the older ones alone; the same title on the same object replaces its own set.
+    `isos`: [(name, azimuth from the object's front)], isometric 3D Documents made with Dialog Surfer (fdoc/iso.py).
     Returns a report; the manifest is saved after every step."""
     title = title.strip()
     # FDOC's views always use its own layer combination and override (one each per project), whatever the window held
@@ -2117,7 +2152,7 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
     manifest = {"project": project, "title": title, "views": {}, "drawings": [], "layouts": []}
     for f in earlier:                                         # all of them: one run must not leave another's views behind
         m = json.loads(f.read_text("utf-8"))
-        for k in ("drawings", "layouts", "leftover"):
+        for k in ("drawings", "layouts", "leftover", "documents3d"):
             manifest.setdefault(k, []).extend(m.get(k, []))
         for n, v in m.get("views", {}).items():
             manifest["views"][f"{f.stem}/{n}"] = v
@@ -2238,6 +2273,8 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
             report["views"] += 1
             placed.append({"name": view.name, "saved": saved, "scale": drawing.scale, "window": win,
                            "paper": ((win[2] - win[0]) * 1000 / drawing.scale, (win[3] - win[1]) * 1000 / drawing.scale)})
+        if isos:
+            _isos(ac, model, todo, isos, title, letters, look_, names, manifest, report, save, tell)
         if sheets:
             tell("Putting the views on A4 sheets...", .95)
             _sheets(ac, placed, project, manifest, report)
@@ -2262,8 +2299,14 @@ from tkinter import font as tkfont
 from tkinter import ttk
 
 from . import arrange, draw, read
-from .frame import SIDES, Model, Shown, View
+try:                                                          # the isometric tool needs the Dialog Surfer add-on in Archicad:
+    from . import iso                                         # the build without it leaves fdoc/iso.py out
+except ImportError:
+    iso = None
+from .frame import SIDES, Model, Shown, View, bridge
 from .tapir import Tapir
+
+CORNERS = iso.CORNERS if iso else ()                     # isometric 3D Documents: (name, azimuth from the front)
 
 C = {"bg": "#F4F4F2", "card": "#FFFFFF", "line": "#DEDEDA", "text": "#1E1E1C", "muted": "#6B6B66", "faint": "#A3A39C",
      "accent": "#1F5FBF", "accent_soft": "#E4EDF9", "ok": "#2E7D4F", "bad": "#C62828", "paper": "#FFFFFF"}
@@ -2372,9 +2415,10 @@ class App:
         return self.widths[text] * self.text_mm()
 
     def _vars(self):
-        self.v = {k: tk.StringVar() for k in (*WANT, "scale", "text", "pen", "around", "round", "per_story", "sheets", "doc_name")}
+        self.v = {k: tk.StringVar() for k in (*WANT, "scale", "text", "pen", "around", "round", "per_story", "sheets", "isos", "doc_name")}
         self.v["round"].set("1")
         self.v["per_story"].set("1")
+        self.iso_on = {n: tk.BooleanVar(value=True) for n, _ in CORNERS}   # each isometric corner on or off
         self.v["around"].set("0")
         self.v["scale"].set("1:10")
         self.v["text"].set("2.8")                             # Arial Narrow 2.8 mm on paper, as the P25003 detail sheets
@@ -2737,6 +2781,7 @@ class App:
         todo = [(v, *self.drawn[v.name]) for v in self.views if v.on and v.name in self.drawn and not v.parent]
         names = {k: self.v[k].get() for k in ("layer_combination", "graphic_override", "mvo", "pen_set", "units", "dim_layer", "label_layer")}
         look = draw.look(self.text_mm(), int(self.v["pen"].get() or 1))
+        isos = tuple(c for c in CORNERS if self.iso_on[c[0]].get())
         sheets = self.v["sheets"].get() == "1"                # read here: tkinter values only on the main thread
         title = self.v["doc_name"].get().strip() or _doc_name(self.parts)
         self.drawing = True
@@ -2752,7 +2797,8 @@ class App:
 
         def done(r):
             self.drawing = False
-            bad = r["failed"] + [f"{w['view']}: shown {w['shown']} model {w['model']}" for w in r["wrong"]]
+            bad = r["failed"] + [f"delete by hand (no API can): 3D Document {d}" for d in r.get("delete_by_hand", [])] + r.get("notes", [])
+            bad = bad + [f"{w['view']}: shown {w['shown']} model {w['model']}" for w in r["wrong"]]
             where = f" on {r['sheets']} A4 sheets" if r["sheets"] else ""
             labels = f", {r['labels']} labels" if r.get("labels") else ""
             self.draw_note.configure(text=f"{r['dimensions']} dimensions{labels} in {r['views']} views{where}, "
@@ -2764,7 +2810,7 @@ class App:
         def work():
             try:
                 return draw.draw_all(Tapir(port=port, timeout=180), self.model, todo, names, look, name, tell,
-                                     sheets=sheets, title=title)
+                                     sheets=sheets, title=title, isos=isos)
             finally:
                 self.drawing = False
         self._bg(work, done)
@@ -2819,6 +2865,11 @@ class App:
                     self._mini(r, "Flip", lambda v=v: self.flip(v))
                 v.note = tk.Label(r, font=self.f["s"], bg=C["card"], fg=C["muted"], text=self._cut_note(v))
                 v.note.pack(side="right", padx=6)
+        for n, _ in CORNERS:                              # isometric 3D Documents, made with Dialog Surfer
+            r = tk.Frame(self.view_list, bg=C["card"])
+            r.pack(fill="x", pady=1)
+            self.check(r, n, self.iso_on[n], self._isos_changed).pack(side="left")
+            tk.Label(r, text="3D Document", font=self.f["s"], bg=C["card"], fg=C["muted"]).pack(side="right", padx=6)
 
     def _mini(self, master, text, cmd):
         tk.Button(master, text=text, command=cmd, relief="flat", bd=0, font=self.f["s"], bg=C["card"], fg=C["accent"],
@@ -3025,7 +3076,8 @@ class App:
     def _tab_row(self):
         for c in self.tabs.winfo_children():
             c.destroy()
-        for n in ["Top"] + [v.name for v in self.views if v.name in self.drawn]:
+        isos = [n for n, _ in CORNERS if self.iso_on[n].get()] if self.model else []
+        for n in ["Top"] + [v.name for v in self.views if v.name in self.drawn] + isos:
             on, bad = n == self.tab, n in self.drawn and self.drawn[n][1].clashes
             f = tk.Frame(self.tabs, bg=C["card"])
             f.pack(side="left")
@@ -3069,6 +3121,8 @@ class App:
                                 text="Select a piece of furniture in Archicad and click Read selection,\nor open a sample.")
         elif self.tab in self.drawn:
             self._paint_view(*self.drawn[self.tab])
+        elif self.tab in dict(CORNERS):
+            self._paint_iso()
         else:
             self._paint_top()
 
@@ -3139,6 +3193,83 @@ class App:
             self.hint.configure(text="Draw a box around the part to enlarge: press and drag.  Esc cancels.")
             return
         self.hint.configure(text=f"{self.tab}, 1:{d.scale} on paper.  " + ("Problems are shown in red." if d.clashes else "No overlaps.") +
+                            "  Scroll to zoom, drag to move, double-click to fit.")
+
+    def _isos_changed(self):
+        if self.tab in dict(CORNERS) and not self.iso_on[self.tab].get():
+            self.tab = "Front" if "Front" in self.drawn else "Top"
+        self._tab_row()
+        self.paint()
+
+    def _paint_iso(self):
+        """An isometric 3D Document as Draw makes it: Archicad's own isometric matrix, the faces back to front, and the
+        overall sizes and the Front view's labels from the same layout Draw places (fdoc/iso.py)."""
+        m = self.model
+        pr = iso.Projection(m, iso.matrix(math.degrees(m.angle) + dict(CORNERS)[self.tab]))
+        front = self.drawn.get("Front") or next((self.drawn[v.name] for v in self.views if v.kind == "elevation" and v.name in self.drawn), None)
+        labels = [(lab["part"], lab["text"]) for lab in front[1].labels] if front else []
+        scale, th = (front[1].scale if front else 10), self.text_mm()
+        key = (self.tab, id(m), tuple(labels), scale, th)
+        if getattr(self, "_iso_key", None) != key:            # the ray tests take a moment: only when something changed
+            faces = []
+            for k, part in enumerate(m.parts):
+                for face in part["faces"]:
+                    n, area = iso._normal(face[0])
+                    if area < 1 or iso._dot(n, pr.eye) <= 1e-6:
+                        continue
+                    depth = sum(iso._dot(q, pr.eye) for q in face[0]) / len(face[0])
+                    faces.append((depth, k, bridge([[pr(q) for q in lp] for lp in face]), n))
+            faces.sort(key=lambda f: f[0])
+            self._iso_key, self._iso = key, (faces, iso.layout(m, pr, labels, scale, th))
+        faces, lay = self._iso
+        x0, y0, x1, y1 = lay["window"]
+        for _, _, poly, _ in faces:
+            for x, y in poly:
+                x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
+        W, H, mg = self.cv.winfo_width(), self.cv.winfo_height(), 26 * self.k
+        z = min((W - 2 * mg) / (x1 - x0), (H - 2 * mg) / (y1 - y0)) * self.zoom
+        if z <= 0:
+            return
+        ox, oy = (W - z * (x1 - x0)) / 2 - z * x0 + self.pan[0], (H + z * (y1 - y0)) / 2 + z * y0 + self.pan[1]
+
+        def pt(p):
+            return ox + p[0] * z, oy - p[1] * z
+
+        def shade(c, f):
+            return "#" + "".join(f"{round(int(c[i:i + 2], 16) * f):02X}" for i in (1, 3, 5))
+        for _, k, poly, n in faces:
+            light = .78 + .22 * max(0.0, .3 * n[0] - .5 * n[1] + .8 * n[2])      # the top lightest, as Archicad shades
+            self.cv.create_polygon([c for p in poly for c in pt(p)], fill=shade(tone(m.parts[k]["material"]), light),
+                                   outline="#4A4A45", width=1)
+        ink, paper_mm = C["text"], z * scale / 1000          # pixels per mm on paper
+        size = -max(1, round(th / .716 * paper_mm))
+        for p, q, r, d, mm in lay["dims"]:
+            L = (q[0] - p[0]) * d[0] + (q[1] - p[1]) * d[1]
+            a, b = r, (r[0] + d[0] * L, r[1] + d[1] * L)
+            for w, e in ((p, a), (q, b)):                    # witness lines
+                self.cv.create_line(*pt(w), *pt(e), fill=ink, width=1)
+            self.cv.create_line(*pt(a), *pt(b), fill=ink, width=1)
+            t = .75 * scale / 1000
+            for e in (a, b):                                  # 45 degree ticks
+                self.cv.create_line(*pt((e[0] - t * (d[0] - d[1]), e[1] - t * (d[1] + d[0]))),
+                                    *pt((e[0] + t * (d[0] - d[1]), e[1] + t * (d[1] + d[0]))), fill=ink, width=2)
+            ang = math.degrees(math.atan2(d[1], d[0]))
+            if ang > 90 or ang <= -90:
+                ang -= 180 if ang > 90 else -180
+            nx, ny = -math.sin(math.radians(ang)), math.cos(math.radians(ang))
+            g = 1.6 * scale / 1000
+            self.cv.create_text(*pt(((a[0] + b[0]) / 2 + nx * g, (a[1] + b[1]) / 2 + ny * g)), text=str(round(mm)),
+                                fill=ink, font=(self.paper_font, size), angle=ang)
+        for _, text, dot, mid, end in lay["labels"]:
+            r = .5 * scale / 1000
+            self.cv.create_oval(*pt((dot[0] - r, dot[1] + r)), *pt((dot[0] + r, dot[1] - r)), fill=ink, outline="")
+            self.cv.create_line(*pt(dot), *pt(mid), *pt(end), fill=ink, width=1)
+            rows = text.split("\n")
+            for i, row in enumerate(rows):
+                y = end[1] + ((len(rows) - 1) / 2 - i) * 1.6 * th * scale / 1000
+                self.cv.create_text(*pt((end[0] + scale / 1000, y)), text=row, fill=ink, font=(self.paper_font, size), anchor="w")
+        note = f"  Hidden from this corner, no label: {', '.join(t.replace(chr(10), ' ') for t in lay['hidden'])}." if lay["hidden"] else ""
+        self.hint.configure(text=f"{self.tab}, 1:{scale} on paper, an isometric 3D Document made with Dialog Surfer.{note}"
                             "  Scroll to zoom, drag to move, double-click to fit.")
 
     def _paint_top(self):
@@ -3241,14 +3372,14 @@ class App:
         return best
 
     def _zoom(self, e):
-        if self.model and self.tab in self.drawn:
+        if self.model and (self.tab in self.drawn or self.tab in dict(CORNERS)):
             old, self.zoom = self.zoom, min(max(self.zoom * 1.2 ** (e.delta / 120), 1.0), 8.0)
             f, cx, cy = self.zoom / old, e.x - self.cv.winfo_width() / 2, e.y - self.cv.winfo_height() / 2
             self.pan = (cx - (cx - self.pan[0]) * f, cy - (cy - self.pan[1]) * f) if self.zoom > 1 else (0.0, 0.0)
             self.paint()
 
     def _fit(self, _=None):
-        if self.model and self.tab in self.drawn:
+        if self.model and (self.tab in self.drawn or self.tab in dict(CORNERS)):
             self.zoom, self.pan = 1.0, (0.0, 0.0)
             self.paint()
 
@@ -3287,7 +3418,7 @@ class App:
         if self.sketch and self.sketch["kind"] == "detail":
             self.sketch["a"] = self._on_view(e)
             self.sketch["at"] = e.x, e.y
-        elif self.tab in self.drawn:
+        elif self.tab in self.drawn or self.tab in dict(CORNERS):
             self.grab = (e.x - self.pan[0], e.y - self.pan[1])
         elif self.sketch:
             if self.sketch["side"]:
@@ -3348,7 +3479,7 @@ class App:
             self.refresh()
 
     def _double(self, e):
-        if self.model and self.tab in self.drawn:
+        if self.model and (self.tab in self.drawn or self.tab in dict(CORNERS)):
             self._fit()
         elif self.sketch:
             self._press(e)

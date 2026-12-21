@@ -8,7 +8,12 @@ in Archicad is not built yet. The older script below draws the MSQM minibar only
 ![The window: section lines on the top view](docs/images/window-top.png)
 
 ## Use it from Archicad
-1. Download [`tapir/FDOC_Tapir.py`](tapir/FDOC_Tapir.py). It is one file, with nothing else to install.
+1. Download one of the two versions. Each is one file:
+   - [`tapir/FDOC_Tapir.py`](tapir/FDOC_Tapir.py): plans, sections, elevations, dimensions and labels. Needs only Tapir.
+   - [`tapir/FDOC_Tapir_Iso.py`](tapir/FDOC_Tapir_Iso.py): the same, plus four isometric 3D Documents from the object's
+     top corners, with dimensions and labels. Archicad has no API for a 3D Document of only the selection, so this
+     version also needs the [Dialog Surfer](https://github.com/zidaneasyad/Archicad-Dialog-Surfer) add-on loaded in
+     Archicad; without it FDOC skips the isometric views and says so.
 2. Add it to the scripts of the Tapir palette.
 3. Select a piece of furniture, start the script, pick the project and click **Read selection**.
 
@@ -36,7 +41,7 @@ python scripts/document.py msqm_minibar --restyle  # also rebuild the graphic ov
 
 | Path | What it is |
 |---|---|
-| `tapir/FDOC_Tapir.py` | The window as one file, built by `scripts/build_tapir.py`. Do not edit it; change `fdoc/` and build again |
+| `tapir/FDOC_Tapir.py`, `tapir/FDOC_Tapir_Iso.py` | The window as one file, without and with the isometric views (`fdoc/iso.py`), built by `scripts/build_tapir.py`. Do not edit them; change `fdoc/` and build again |
 | `docs/PLAN.md` | Scope, drawing set, milestones, risks, open decisions |
 | `docs/STYLE.md` | The measured style of the reference sheets |
 | `docs/RULES.md` | Drafting rules: where to cut, what to dimension, how to label |

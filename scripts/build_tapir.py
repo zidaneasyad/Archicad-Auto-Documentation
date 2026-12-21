@@ -1,4 +1,7 @@
-"""Pack the window into one file for the Tapir palette:  python scripts/build_tapir.py  ->  tapir/FDOC_Tapir.py
+"""Pack the window into one file for the Tapir palette:  python scripts/build_tapir.py  ->  two files in tapir/:
+  FDOC_Tapir.py      everything but the isometric views: needs only Tapir.
+  FDOC_Tapir_Iso.py  with the four isometric 3D Documents: also needs the Dialog Surfer add-on loaded in Archicad
+                     (https://github.com/zidaneasyad/Archicad-Dialog-Surfer).
 
 Edit the files in fdoc/, then build again. The packed file holds the same source as plain text, nothing is compressed.
 """
@@ -6,7 +9,7 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ORDER = ("tapir", "frame", "arrange", "read", "draw", "ui")           # each one only needs those before it
+ORDER = ("tapir", "frame", "arrange", "read", "draw", "iso", "ui")           # each one only needs those before it
 
 HEAD = '''"""Furniture Auto Documentation (FDOC) - one-file version for the Tapir palette.
 
@@ -56,13 +59,14 @@ if __name__ == "__main__":
     main()
 '''
 
-out = HEAD
-for name in ORDER:
-    text = (ROOT / "fdoc" / f"{name}.py").read_text("utf-8")
-    ast.parse(text, feature_version=(3, 9))
-    assert "'''" not in text and not text.endswith("\\"), f"{name}.py cannot be packed as plain text"
-    out += f"\n# {'-' * 40} fdoc/{name}.py\nSOURCE[\"{name}\"] = r'''{text}'''\n"
-target = ROOT / "tapir" / "FDOC_Tapir.py"
-target.parent.mkdir(exist_ok=True)
-target.write_text(out + TAIL, "utf-8", newline="\n")
-print(f"{target.relative_to(ROOT)}: {target.stat().st_size / 1024:.0f} KB, {out.count(chr(10))} lines")
+for file, order in (("FDOC_Tapir.py", tuple(n for n in ORDER if n != "iso")), ("FDOC_Tapir_Iso.py", ORDER)):
+    out = HEAD
+    for name in order:
+        text = (ROOT / "fdoc" / f"{name}.py").read_text("utf-8")
+        ast.parse(text, feature_version=(3, 9))
+        assert "'''" not in text and not text.endswith("\\"), f"{name}.py cannot be packed as plain text"
+        out += f"\n# {'-' * 40} fdoc/{name}.py\nSOURCE[\"{name}\"] = r'''{text}'''\n"
+    target = ROOT / "tapir" / file
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(out + TAIL, "utf-8", newline="\n")
+    print(f"{target.relative_to(ROOT)}: {target.stat().st_size / 1024:.0f} KB, {out.count(chr(10))} lines")
