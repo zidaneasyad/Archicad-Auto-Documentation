@@ -2110,7 +2110,7 @@ def _isos(ac, model, todo, isos, title, letters, st, names, manifest, report, sa
     there, taken = {d["databaseId"]["guid"] for d in dbs}, {d.get("referenceId") for d in dbs}
     report["delete_by_hand"] = [f"{d['ref']} {d['name']}" for d in old if d["db"] in there]   # no API deletes one (GAPS 17)
     manifest["documents3d"] = [d for d in old if d["db"] in there]
-    if not iso.surfer_loaded():
+    if not iso.surfer(ac):
         report["failed"].append("isometric views skipped: Dialog Surfer is not loaded in Archicad")
         return
     front = next((d for v, _, d in todo if v.name == "Front"), None) or next((d for v, _, d in todo if v.kind == "elevation"), None)

@@ -12,7 +12,7 @@ in Archicad is not built yet. The older script below draws the MSQM minibar only
    - [`tapir/FDOC_Tapir.py`](tapir/FDOC_Tapir.py): plans, sections, elevations, dimensions and labels. Needs only Tapir.
    - [`tapir/FDOC_Tapir_Iso.py`](tapir/FDOC_Tapir_Iso.py): the same, plus four isometric 3D Documents from the object's
      top corners, with dimensions and labels. Archicad has no API for a 3D Document of only the selection, so this
-     version also needs the [Dialog Surfer](https://github.com/zidaneasyad/Archicad-Dialog-Surfer) add-on loaded in
+     version also needs the [Dialog Surfer](https://github.com/zidaneasyad/Archicad-Dialog-Surfer) add-on (0.4 or later; the first build also works) loaded in
      Archicad; without it FDOC skips the isometric views and says so.
 2. Add it to the scripts of the Tapir palette.
 3. Select a piece of furniture, start the script, pick the project and click **Read selection**.

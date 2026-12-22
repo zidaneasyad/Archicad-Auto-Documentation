@@ -43,6 +43,15 @@ def surfer_loaded() -> bool:
     return bool(last) and last[-1].rstrip().endswith("loaded") and not last[-1].rstrip().endswith("unloaded")
 
 
+def surfer(ac: Tapir) -> str | None:
+    """How to reach Dialog Surfer: "json" (0.2 and later answer DialogSurfer.GetVersion on Archicad's port), "arm" (the
+    first probe build, only the arm file), or None when it is not loaded."""
+    r = _addon(ac, "DialogSurfer", "GetVersion", timeout=10)
+    if r.get("succeeded") and (r.get("result") or {}).get("addOnCommandResponse", {}).get("succeeded") is not False:
+        return "json"
+    return "arm" if surfer_loaded() else None
+
+
 def _addon(ac: Tapir, ns: str, cmd: str, params=None, timeout=30) -> dict:
     return ac._raw(ac.port, {"command": "API.ExecuteAddOnCommand", "parameters": {
         "addOnCommandId": {"commandNamespace": ns, "commandName": cmd}, "addOnCommandParameters": params or {}}}, timeout)
@@ -88,6 +97,54 @@ def make_document(ac: Tapir, guids: list[str], azimuth: float, ref: str, name: s
     _post(ac, FIT_IN_WINDOW)
     time.sleep(2)
     before = {d["databaseId"]["guid"] for d in ac.call("GetDatabases", {"types": ["DocumentFrom3D"]})["databases"]}
+    if surfer(ac) == "json":
+        _new_document_json(ac, ref, name)
+    else:
+        _new_document_arm(ac, ref, name)
+    new = [d for d in ac.call("GetDatabases", {"types": ["DocumentFrom3D"]})["databases"]
+           if d["databaseId"]["guid"] not in before]
+    if len(new) != 1 or new[0].get("referenceId") != ref:
+        raise TapirError(f"expected the 3D Document {ref}, found {[(d.get('referenceId'), d.get('name')) for d in new]}")
+    from .draw import _tree
+    item = next(n for n in _walk(_tree(ac, "ProjectMap")) if n.get("type") == "DocumentFrom3DItem" and n.get("prefix") == ref)
+    s = ac.call("Get3DDocumentSettings", {"navigatorItemId": item["navigatorItemId"]})["settings"]
+    return {"databaseId": new[0]["databaseId"], "navigatorItemId": item["navigatorItemId"],
+            "matrix": s["projectionSetting"]["axono"]["tranmat"]}
+
+
+def _new_document_json(ac: Tapir, ref: str, name: str) -> None:
+    """Dialog Surfer 0.4: RunDialogCommand arms for the dialog and posts the menu command; GetLastResult says whether
+    the fields were set and OK pressed ("applied")."""
+    r = _addon(ac, "DialogSurfer", "RunDialogCommand", {
+        "commandId": int(NEW_3D_DOCUMENT[0].split("-")[0]), "developerId": 0, "productId": 0, "timeoutMs": 15000,
+        "title": DIALOG, "press": "accept",
+        "fields": [{"item": REF_ITEM, "text": ref}, {"item": NAME_ITEM, "text": name}]})
+    out = (r.get("result") or {}).get("addOnCommandResponse", {})
+    if not r.get("succeeded") or out.get("succeeded") is False:
+        raise TapirError(f"Dialog Surfer refused New 3D Document: {r.get('error') or out.get('error')}")
+    t = time.time()
+    time.sleep(.5)
+    while _blocked(ac) and time.time() - t < 17:
+        time.sleep(.2)
+    if _blocked(ac):
+        raise TapirError(f"{DIALOG!r} is still open: Dialog Surfer did not confirm it; press Cancel in Archicad")
+    state = None
+    while time.time() - t < 17:
+        res = _addon(ac, "DialogSurfer", "GetLastResult")
+        state = (res.get("result") or {}).get("addOnCommandResponse", {}).get("state")
+        if state != "armed":
+            break
+        time.sleep(.25)
+    if state != "applied":
+        auto = _addon(ac, "TapirCommand", "GetDialogAutoClose")
+        if ((auto.get("result") or {}).get("addOnCommandResponse") or {}).get("enabled"):
+            raise TapirError("Tapir's dialog auto close is on and closed New 3D Document before Dialog Surfer could fill "
+                             "it: switch it off (SetDialogAutoClose)")
+        raise TapirError(f"Dialog Surfer did not make the 3D Document (state {state!r})")
+
+
+def _new_document_arm(ac: Tapir, ref: str, name: str) -> None:
+    """The first Dialog Surfer build: an arm file it reads when the dialog opens."""
     arm = os.path.join(os.environ.get("TEMP", "."), "DialogSurfer.arm")
     with open(arm, "w", encoding="utf-8") as f:              # one shot: Dialog Surfer deletes it when it acts
         f.write(f"title={DIALOG}\nset {REF_ITEM}={ref}\nset {NAME_ITEM}={name}\npress=accept\n")
@@ -102,15 +159,6 @@ def make_document(ac: Tapir, guids: list[str], azimuth: float, ref: str, name: s
     finally:
         if os.path.exists(arm):                                # never leave an arm for a dialog the user opens later
             os.remove(arm)
-    new = [d for d in ac.call("GetDatabases", {"types": ["DocumentFrom3D"]})["databases"]
-           if d["databaseId"]["guid"] not in before]
-    if len(new) != 1 or new[0].get("referenceId") != ref:
-        raise TapirError(f"expected the 3D Document {ref}, found {[(d.get('referenceId'), d.get('name')) for d in new]}")
-    from .draw import _tree
-    item = next(n for n in _walk(_tree(ac, "ProjectMap")) if n.get("type") == "DocumentFrom3DItem" and n.get("prefix") == ref)
-    s = ac.call("Get3DDocumentSettings", {"navigatorItemId": item["navigatorItemId"]})["settings"]
-    return {"databaseId": new[0]["databaseId"], "navigatorItemId": item["navigatorItemId"],
-            "matrix": s["projectionSetting"]["axono"]["tranmat"]}
 
 
 # -- geometry -----------------------------------------------------------------------------------------------------------
