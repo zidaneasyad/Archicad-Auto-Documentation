@@ -118,6 +118,31 @@ def _use(ac, own):
             ac.call("ActivateLayerCombination", {"attributeId": a["attributeId"]})
 
 
+def show_on_sheets(ac, manifest, report):
+    """Every window of Archicad keeps its own layer combination, so a sheet made or refilled while FDOC's was current hides its
+    own Drawings (GAPS 35). Such a sheet gets the combination of the set's other sheets, else one that shows the Drawings."""
+    need = {d.get("layerIndex") for d in ac.details([{"elementId": {"guid": g}} for g in manifest.get("drawings", [])]) if "error" not in d} - {None}
+    if not need:
+        return
+    combos, bad, good = _attr(ac, "LayerCombination"), [], None
+    shows = {n: need <= _shown(ac, n) for n in combos}
+    for g in manifest.get("layouts", []):
+        ac.call("ChangeWindow", {"databaseId": {"guid": g}})
+        now = ac.call("GetCurrentLayerCombination", {}).get("name")
+        if shows.get(now):
+            good = good or now
+        else:
+            bad.append(g)
+    fit = [n for n in combos if shows[n]]
+    good = good or next((n for n in fit if "layout" in n.lower()), fit[0] if fit else None)
+    if bad and not good:
+        report["failed"].append("no layer combination of this project shows the layer of the drawings: the sheets look empty until one does")
+        return
+    for g in bad:
+        ac.call("ChangeWindow", {"databaseId": {"guid": g}})
+        ac.call("ActivateLayerCombination", {"attributeId": combos[good]["attributeId"]})
+
+
 def _own_layers(ac, model, names, extra=(), keep=()) -> dict[str, dict]:
     """FDOC's annotation goes on its own layers. FDOC's one layer combination shows them and the layers of every object
     FDOC documented (`keep`, what it showed before this run), nothing else."""
@@ -411,6 +436,7 @@ def layouts_only(ac: Tapir, model, project: str, title: str, master: dict, area,
             _use(ac, own)
         if was:
             ac.call("ActivateLayerCombination", {"attributeId": was})
+    show_on_sheets(ac, manifest, report)
     return report
 
 
