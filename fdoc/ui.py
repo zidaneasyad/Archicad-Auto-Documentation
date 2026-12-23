@@ -32,7 +32,7 @@ SCALES = ("1:2", "1:5", "1:10", "1:20", "1:25", "1:50", "1:100", "1:200")
 TEXTS = read.SAMPLES.parent / "labels"
 MASTERS = read.SAMPLES.parents[1] / "config" / "masters_sample.json"       # four masters as read once, for the preview without Archicad
 VIEWMAP, BOTH = "View Map only", "View Map and layouts"
-REASONS = ("", "Read a selection to draw it in Archicad", "Draw the views first to create layouts")
+REASONS = ("", "Read a selection to draw it in Archicad", "Not drawn in Archicad yet")
 SETTINGS = read.SAMPLES.parent / "settings.json"                        # last choices; used again when the project has them
 WANT = {"dimension": ("Dimension",), "radial": ("Rad. Dimension",), "angle": ("Angle Dimension",), "level": ("Elevation Dimension", "Dimension"), "label": ("Label - Text", "Label"),
         "units": ("Plain Millimeter",), "dim_layer": ("FDOC - Dimensions",), "label_layer": ("FDOC - Labels",),
@@ -206,7 +206,7 @@ class App:
         self.more = self.button(bar, "Show notes", self._list, small=True)
         self.draw_btn = self.button(bar, "Draw in Archicad", self.draw_all, main=True)
         self.draw_btn.pack(side="right")
-        self.layout_btn = self.button(bar, "Create layouts", self.create_layouts)
+        self.layout_btn = self.button(bar, "Layout preview", self.create_layouts)
         self.layout_btn.pack(side="right", padx=(0, 8))
         tk.Entry(bar, textvariable=self.v["doc_name"], width=18, font=self.f["b"], relief="flat", bg=C["card"], fg=C["text"],
                  highlightthickness=1, highlightbackground=C["line"], highlightcolor=C["accent"]).pack(side="right", padx=(0, 8), ipady=4)
@@ -313,8 +313,8 @@ class App:
         self.button(row, "Reset area", self._lay_reset, small=True).pack(side="right")
         self.lay_info = tk.Label(row, font=self.f["s"], bg=C["card"], fg=C["muted"], justify="left", anchor="w", wraplength=int(210 * self.k))
         self.lay_info.pack(side="left", fill="x", expand=True)
-        tk.Label(ly, text="Grey: what the master already holds. Blue: where views go; drag its edges. Create layouts arranges the "
-                          "views already in the View Map, without drawing again.", font=self.f["s"], bg=C["card"], fg=C["muted"],
+        tk.Label(ly, text="Grey: what the master already holds. Blue: where views go; drag its edges. Layout preview arranges the "
+                          "pages, before or after drawing.", font=self.f["s"], bg=C["card"], fg=C["muted"],
                  justify="left", wraplength=int(296 * self.k)).pack(anchor="w", pady=(8, 0))
         lt = self.card(self.pages["Label texts"], "Label texts", expand=True)
         tk.Label(lt, text="Materials come from the model. Type what a part is for and it is written inside that part, or beside it "
@@ -552,7 +552,7 @@ class App:
         ok = bool(self.model and getattr(self, "live", None))
         lay = ok and draw.drawn_for(self.model, self.live_name, self._title())
         self._btn(self.draw_btn, ok, True)
-        self._btn(self.layout_btn, lay)
+        self._btn(self.layout_btn, ok)
         if hasattr(self, "ifc_undo"):
             self._ifc_undo_button()
         if not getattr(self, "drawing", False) and self.draw_note.cget("text") in REASONS:
@@ -594,19 +594,23 @@ class App:
         return m, list(self.area), self._others(m)
 
     def create_layouts(self):
-        """Opens the window where the pages are arranged; nothing is made in Archicad until its Create button."""
+        """Opens the window where the pages are arranged; nothing is made in Archicad until its Create button. Before the
+        first draw it shows the views as they will be drawn, and Create draws them first."""
         if not (self.model and self.live) or getattr(self, "drawing", False):
             return
         args = self._layout_args()
         if not args:
             return
         try:
-            views, saved = draw.layout_state(self.model, self.live_name, self._title())
+            title = self._title()
+            ready = draw.drawn_for(self.model, self.live_name, title)
+            rule = draw.layout_label(title, self.live_name) + " #"
+            views, saved = draw.layout_state(self.model, self.live_name, title) if ready else (self._planned(), None)
         except (TapirError, ValueError) as e:
             self.status.configure(text=str(e)[:140], fg=C["bad"])
             return
         if not views:
-            self.status.configure(text="Nothing has been drawn for this object yet", fg=C["bad"])
+            self.status.configure(text="Switch on a view first", fg=C["bad"])
             return
         m, area, others = args
         items = {v["name"]: v for v in views}
@@ -617,52 +621,87 @@ class App:
             n = self.v["per_page"].get()
             arr, left = pg.auto(items, area, key, None if n == "Auto" else int(n), self.v["separate"].get() == "1", others)
             notes = [f"{a}: {b}" for a, b in left]
+        if ready:
+            new = [v.name for v in self.views if v.on and not v.parent and v.name in self.drawn and v.name not in items]
+            notes += [f"Not drawn yet: {', '.join(new)}. Draw in Archicad adds them."] if new else []
         port, name, title, model = self.live, self.live_name, self._title(), self.model
         names = {k: self.v[k].get() for k in ("dim_layer", "label_layer")}
 
-        def go(pages, final):
+        def go(pages, final, before=()):
             self.v["per_page"].set(str(final["per_page"]))
             self.v["separate"].set("1" if final["separate"] else "0")
+            titles = pg.titles(final, items, rule)
             tell = self._job()
             self.draw_note.configure(text=f"Making layouts on {m['name']} in {name}...", fg=C["muted"])
 
             def done(r):
                 self.drawing = False
-                self.draw_problems = r["failed"]
+                self.draw_problems = r["failed"] = [*before, *r["failed"]]
                 self.draw_note.configure(text=self._layout_text(r) + (f", {len(r['failed'])} problems (Show notes)" if r["failed"] else ""),
                                          fg=C["bad"] if r["failed"] else C["ok"])
                 self.progress.configure(value=100, style="FDOC.Done.Horizontal.TProgressbar")
 
             def work():
                 try:
-                    return draw.layouts_only(Tapir(port=port, timeout=180), model, name, title, m, area, others, tell, names, pages, final)
+                    return draw.layouts_only(Tapir(port=port, timeout=180), model, name, title, m, area, others, tell, names, pages, final, titles)
                 finally:
                     self.drawing = False
             self._bg(work, done)
-        self.editor = Editor(self, items, m, area, arr, notes, others, go, self._art)
+        first = lambda pages, final: self.draw_all(then=lambda bad: go(pages, final, bad))      # noqa: E731
+        self.editor = Editor(self, items, m, area, arr, notes, others, go if ready else first, self._art, rule, "Create" if ready else "Draw and create")
+
+    def _planned(self):
+        """The views that Draw in Archicad would make now, isometrics included, with their sizes on paper."""
+        out = draw.planned(self.model, [(v, *self.drawn[v.name]) for v in self.views if v.on and v.name in self.drawn and not v.parent])
+        for n in [n for n, _ in CORNERS if self.iso_on[n].get()] if out else []:
+            _, lay, scale, _ = self._iso_view(n)
+            w = lay["window"]
+            out.append({"name": n, "kind": "iso", "scale": scale, "w": (w[2] - w[0]) * 1000 / scale, "h": (w[3] - w[1]) * 1000 / scale, "floor": None, "window": w})
+        return out
 
     def _art(self, cv, name, pt, z, tag):
         """The real linework of a view in memory, for the layout window. False when the view is not in memory."""
+        if name in dict(CORNERS):
+            view = self._iso_view(name)
+            w, s = view[1]["window"], view[2] / 1000
+            self._iso_art(cv, view, lambda p: pt((p[0] - w[0]) / s, (p[1] - w[1]) / s), z, tag)
+            return True
         got = self.drawn.get(name)
         if not got:
             return False
         g, d = got
         x0, y0 = d.extent[:2]
-        P = lambda x, y: pt(x - x0, y - y0)                                                    # noqa: E731
+        P, turn = (lambda x, y: pt(x - x0, y - y0)), 0.0                                       # noqa: E731
+        if g.view.kind == "plan":                             # Archicad's plan keeps the piece turned as it stands in the project
+            fr, k = draw.Frame(self.model, g.view, g), d.scale / 1000
+            w, turn = draw._window(fr, g, d), math.degrees(self.model.angle)
+
+            def P(x, y):
+                a, b = fr.to(g.u0 + x * d.scale, g.v0 + y * d.scale)
+                return pt((a - w[0]) / k, (b - w[1]) / k)
         self._body(g, lambda u, v: P((u - g.u0) / d.scale, (v - g.v0) / d.scale), max(1, round(.3 * z)), cv, tag)
         for q in d.lines:
             cv.create_line(*P(*q.a), *P(*q.b), fill=C["text"], tags=tag)
+        for x, y in d.ticks:
+            cv.create_line(*P(x - .75, y - .75), *P(x + .75, y + .75), fill=C["text"], tags=tag)
+        for (x, y), (dx, dy) in d.arrows:
+            cv.create_polygon(*P(x, y), *P(x + 1.8 * dx - .4 * dy, y + 1.8 * dy + .4 * dx), *P(x + 1.8 * dx + .4 * dy, y + 1.8 * dy - .4 * dx), fill=C["text"], tags=tag)
+        for x, y in d.dots:
+            cv.create_oval(*P(x - .5, y + .5), *P(x + .5, y - .5), fill=C["text"], outline="", tags=tag)
+        for x, y in d.levels:
+            cv.create_polygon(*P(x, y), *P(x - 1.3, y + 2.2), *P(x + 1.3, y + 2.2), fill=C["text"], tags=tag)
         th, size = self.text_mm(), -round(self.text_mm() / .716 * z)
         if size <= -4:
             for t in d.texts:
                 left = t.kind == "label" and t.x > d.size[0]      # as _paint_view: labels beside the object start at their leader
                 cv.create_text(*P(t.x - t.w / 2 if left else t.x, t.y), text=t.text, fill=C["text"], font=(self.paper_font, size), justify="left" if left else "center",
-                               anchor="w" if left else "center", angle=90 if t.upright else 0, tags=tag)
+                               anchor="w" if left else "center", angle=90 - (90 - (90 if t.upright else 0) - turn) % 180, tags=tag)
         return True
 
-    def draw_all(self):
+    def draw_all(self, then=None):
         """Every view that is on goes into Archicad: its Section, Elevation or story plan, a saved view, the dimensions,
-        then, if asked, the views on layouts. A second run replaces what the first one made, and nothing else."""
+        then, if asked, the views on layouts. A second run replaces what the first one made, and nothing else.
+        `then`: makes the pages arranged before the draw, with the problems so far; without it the layout window opens."""
         if not (self.model and self.live) or getattr(self, "drawing", False):
             return
         port, name = self.live, self.live_name
@@ -670,10 +709,10 @@ class App:
         names = {k: self.v[k].get() for k in ("layer_combination", "graphic_override", "mvo", "pen_set", "units", "dim_layer", "label_layer")}
         look = draw.look(self.text_mm(), int(self.v["pen"].get() or 1))
         isos = tuple(c for c in CORNERS if self.iso_on[c[0]].get())
-        both = self.v["dest"].get() == BOTH                                    # read here: tkinter values only on the main thread
+        both = bool(then) or self.v["dest"].get() == BOTH                      # read here: tkinter values only on the main thread
         if both and not self._layout_args():
             return
-        words = self._fit_check() if both else ""
+        words = self._fit_check() if both and not then else ""
         if words and not messagebox.askyesno("Drawings do not fit the page", words + "\n\nDraw anyway? The views are made; what does not fit stays off "
                                              "the sheets.", icon="warning", default="no", parent=self.root):
             return
@@ -703,7 +742,9 @@ class App:
             self.draw_problems = bad
             self.progress.configure(value=100, style="FDOC.Done.Horizontal.TProgressbar")   # green: done
             self._draw_ready()
-            if both and r["views"]:
+            if then and r["views"]:
+                self.root.after(200, lambda: then(bad))
+            elif both and r["views"]:
                 self.root.after(200, self.create_layouts)             # the window where the pages are arranged
 
         def work():
@@ -1282,16 +1323,17 @@ class App:
         self._tab_row()
         self.paint()
 
-    def _paint_iso(self):
+    def _iso_view(self, name):
         """An isometric 3D Document as Draw makes it: Archicad's own isometric matrix, the faces back to front, and the
-        overall sizes and the Front view's labels from the same layout Draw places (fdoc/iso.py)."""
+        overall sizes and the Front view's labels from the same layout Draw places (fdoc/iso.py).
+        Returns (faces, layout, scale, text height)."""
         m = self.model
-        pr = iso.Projection(m, iso.matrix(math.degrees(m.angle) + dict(CORNERS)[self.tab]))
+        pr = iso.Projection(m, iso.matrix(math.degrees(m.angle) + dict(CORNERS)[name]))
         front = self.drawn.get("Front") or next((self.drawn[v.name] for v in self.views if v.kind == "elevation" and v.name in self.drawn), None)
         labels = [(lab["part"], lab["text"]) for lab in front[1].labels] if front else []
         scale, th = (front[1].scale if front else 10), self.text_mm()
-        key = (self.tab, id(m), tuple(labels), scale, th)
-        if getattr(self, "_iso_key", None) != key:            # the ray tests take a moment: only when something changed
+        key, kept = (id(m), tuple(labels), scale, th), self.__dict__.setdefault("_isos_kept", {})
+        if kept.get(name, (None,))[0] != key:                 # the ray tests take a moment: only when something changed
             faces = []
             for k, part in enumerate(m.parts):
                 for face in part["faces"]:
@@ -1301,8 +1343,12 @@ class App:
                     depth = sum(iso._dot(q, pr.eye) for q in face[0]) / len(face[0])
                     faces.append((depth, k, bridge([[pr(q) for q in lp] for lp in face]), n))
             faces.sort(key=lambda f: f[0])
-            self._iso_key, self._iso = key, (faces, iso.layout(m, pr, labels, scale, th))
-        faces, lay = self._iso
+            kept[name] = key, (faces, iso.layout(m, pr, labels, scale, th), scale, th)
+        return kept[name][1]
+
+    def _paint_iso(self):
+        view = self._iso_view(self.tab)
+        faces, lay, scale, _ = view
         x0, y0, x1, y1 = lay["window"]
         for _, _, poly, _ in faces:
             for x, y in poly:
@@ -1313,45 +1359,48 @@ class App:
             return
         ox, oy = (W - z * (x1 - x0)) / 2 - z * x0 + self.pan[0], (H + z * (y1 - y0)) / 2 + z * y0 + self.pan[1]
 
-        def pt(p):
-            return ox + p[0] * z, oy - p[1] * z
+        self._iso_art(self.cv, view, lambda p: (ox + p[0] * z, oy - p[1] * z), z * scale / 1000)
+        note = f"  Hidden from this corner, no label: {', '.join(t.replace(chr(10), ' ') for t in lay['hidden'])}." if lay["hidden"] else ""
+        self.hint.configure(text=f"{self.tab}, 1:{scale} on paper, an isometric 3D Document made with Dialog Surfer.{note}"
+                            "  Scroll to zoom, drag to move, double-click to fit.")
+
+    def _iso_art(self, cv, view, pt, paper_mm, tag=()):
+        """pt maps the 3D Document's window (metres) to pixels, paper_mm = pixels per mm on paper."""
+        (faces, lay, scale, th), m = view, self.model
 
         def shade(c, f):
             return "#" + "".join(f"{round(int(c[i:i + 2], 16) * f):02X}" for i in (1, 3, 5))
         for _, k, poly, n in faces:
             light = .78 + .22 * max(0.0, .3 * n[0] - .5 * n[1] + .8 * n[2])      # the top lightest, as Archicad shades
-            self.cv.create_polygon([c for p in poly for c in pt(p)], fill=shade(tone(m.parts[k]["material"]), light),
-                                   outline="#4A4A45", width=1)
-        ink, paper_mm = C["text"], z * scale / 1000          # pixels per mm on paper
+            cv.create_polygon([c for p in poly for c in pt(p)], fill=shade(tone(m.parts[k]["material"]), light),
+                                   outline="#4A4A45", width=1, tags=tag)
+        ink = C["text"]
         size = -max(1, round(th / .716 * paper_mm))
         for p, q, r, d, mm in lay["dims"]:
             L = (q[0] - p[0]) * d[0] + (q[1] - p[1]) * d[1]
             a, b = r, (r[0] + d[0] * L, r[1] + d[1] * L)
             for w, e in ((p, a), (q, b)):                    # witness lines
-                self.cv.create_line(*pt(w), *pt(e), fill=ink, width=1)
-            self.cv.create_line(*pt(a), *pt(b), fill=ink, width=1)
+                cv.create_line(*pt(w), *pt(e), fill=ink, width=1, tags=tag)
+            cv.create_line(*pt(a), *pt(b), fill=ink, width=1, tags=tag)
             t = .75 * scale / 1000
             for e in (a, b):                                  # 45 degree ticks
-                self.cv.create_line(*pt((e[0] - t * (d[0] - d[1]), e[1] - t * (d[1] + d[0]))),
-                                    *pt((e[0] + t * (d[0] - d[1]), e[1] + t * (d[1] + d[0]))), fill=ink, width=2)
+                cv.create_line(*pt((e[0] - t * (d[0] - d[1]), e[1] - t * (d[1] + d[0]))),
+                                    *pt((e[0] + t * (d[0] - d[1]), e[1] + t * (d[1] + d[0]))), fill=ink, width=2, tags=tag)
             ang = math.degrees(math.atan2(d[1], d[0]))
             if ang > 90 or ang <= -90:
                 ang -= 180 if ang > 90 else -180
             nx, ny = -math.sin(math.radians(ang)), math.cos(math.radians(ang))
             g = 1.6 * scale / 1000
-            self.cv.create_text(*pt(((a[0] + b[0]) / 2 + nx * g, (a[1] + b[1]) / 2 + ny * g)), text=str(round(mm)),
-                                fill=ink, font=(self.paper_font, size), angle=ang)
+            cv.create_text(*pt(((a[0] + b[0]) / 2 + nx * g, (a[1] + b[1]) / 2 + ny * g)), text=str(round(mm)),
+                                fill=ink, font=(self.paper_font, size), angle=ang, tags=tag)
         for _, text, dot, mid, end in lay["labels"]:
             r = .5 * scale / 1000
-            self.cv.create_oval(*pt((dot[0] - r, dot[1] + r)), *pt((dot[0] + r, dot[1] - r)), fill=ink, outline="")
-            self.cv.create_line(*pt(dot), *pt(mid), *pt(end), fill=ink, width=1)
+            cv.create_oval(*pt((dot[0] - r, dot[1] + r)), *pt((dot[0] + r, dot[1] - r)), fill=ink, outline="", tags=tag)
+            cv.create_line(*pt(dot), *pt(mid), *pt(end), fill=ink, width=1, tags=tag)
             rows = text.split("\n")
             for i, row in enumerate(rows):
                 y = end[1] + ((len(rows) - 1) / 2 - i) * 1.6 * th * scale / 1000
-                self.cv.create_text(*pt((end[0] + scale / 1000, y)), text=row, fill=ink, font=(self.paper_font, size), anchor="w")
-        note = f"  Hidden from this corner, no label: {', '.join(t.replace(chr(10), ' ') for t in lay['hidden'])}." if lay["hidden"] else ""
-        self.hint.configure(text=f"{self.tab}, 1:{scale} on paper, an isometric 3D Document made with Dialog Surfer.{note}"
-                            "  Scroll to zoom, drag to move, double-click to fit.")
+                cv.create_text(*pt((end[0] + scale / 1000, y)), text=row, fill=ink, font=(self.paper_font, size), anchor="w", tags=tag)
 
     def _paint_top(self):
         v = View("Top", "plan")

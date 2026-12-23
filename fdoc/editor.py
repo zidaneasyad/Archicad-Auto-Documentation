@@ -8,19 +8,21 @@ import tkinter as tk
 from tkinter import ttk
 
 from . import pages as pg
-from . import sheets
+from . import raster, sheets
 
 PER = ("Auto", "1", "2", "3", "4", "6")
 
 
 class Editor:
-    def __init__(self, app, items, master, area, arr, notes, others, on_create, art=None):
+    def __init__(self, app, items, master, area, arr, notes, others, on_create, art=None, name="Layout #", verb="Create"):
         """items: {name: view dict}; arr: the arrangement to start from; art(canvas, name, pt, z, tag) draws the real linework of a view
-        (pt maps mm from the window's lower left corner to canvas pixels, z = pixels per mm, items get `tag`); False when it has none."""
+        (pt maps mm from the window's lower left corner to canvas pixels, z = pixels per mm, items get `tag`); False when it has none.
+        name: how layouts are called until a rule is typed; verb: what the main button does with the layouts."""
         self.app, self.C, self.f, self.k = app, app.C, app.f, app.k
         self.items, self.master, self.area, self.others, self.on_create, self.art = items, master, list(area), others, on_create, art
         self.arr, self.hist, self.page, self.sel, self.notes, self.drag = arr, [], 0, None, list(notes), None
-        self.key = sheets.key(master)
+        self.key, self.name, self.verb = sheets.key(master), name, verb
+        self.pics, self.job, self.last, self.view, self.boxes, self.filling = {}, None, None, None, [], False    # pics: each drawing as one smooth picture
         C = self.C
         w = tk.Toplevel(app.root, bg=C["bg"])
         self.w = w
@@ -42,6 +44,17 @@ class Editor:
         for text, cmd in (("Arrange again", self.arrange_again), ("Undo", self.undo), ("Center", lambda: self.tidy(pg.centre)),
                           ("Space evenly", lambda: self.tidy(pg.space_evenly)), ("Take off sheets", self.take_off)):
             app.button(row, text, cmd, small=True).pack(side="left", padx=3)
+        row = tk.Frame(bar, bg=C["card"])                     # names and IDs of all pages
+        row.pack(fill="x", padx=10, pady=(0, 8))
+        self.name_rule, self.id_rule = tk.StringVar(value=arr.get("name_rule") or name), tk.StringVar(value=arr.get("id_rule", ""))
+        self.first, self.page_name, self.page_id = tk.StringVar(value=str(arr.get("first", 1))), tk.StringVar(), tk.StringVar()
+        self._field(row, "Name of all pages", self.name_rule, 30)
+        self._field(row, "ID", self.id_rule, 11)
+        self._field(row, "First number", self.first, 4, True)
+        tk.Label(row, text="# = page number (## = 01), <type> = Plans, Elevations ...  Empty ID: Archicad numbers it.", font=self.f["s"], bg=C["card"],
+                 fg=C["faint"]).pack(side="left")
+        for v in (self.name_rule, self.id_rule, self.first):
+            v.trace_add("write", lambda *_: self._ruled())
         self.top = tk.Label(bar, font=self.f["s"], bg=C["card"], fg=C["muted"], anchor="w", justify="left", wraplength=int(1060 * self.k))
         self.top.pack(fill="x", padx=10, pady=(0, 8))
         foot = tk.Frame(w, bg=C["bg"])
@@ -70,15 +83,97 @@ class Editor:
         self.th.bind("<MouseWheel>", lambda e: self.th.yview_scroll(-e.delta // 120, "units"))
         left = tk.Frame(body, bg=C["card"], highlightthickness=1, highlightbackground=C["line"])
         left.pack(side="left", fill="both", expand=True)
+        row = tk.Frame(left, bg=C["card"])                    # name and ID of the page shown
+        row.pack(fill="x", padx=10, pady=6)
+        self.page_no = tk.Label(row, font=self.f["bb"], bg=C["card"], fg=C["text"])
+        self.page_no.pack(side="left", padx=(0, 10))
+        self.page_boxes = [self._field(row, "Name", self.page_name, 34), self._field(row, "ID", self.page_id, 11)]
+        self.page_rule = app.button(row, "Same as the others", self._unname, small=True)
+        self.page_auto = tk.Label(row, font=self.f["s"], bg=C["card"], fg=C["faint"])
+        self.page_auto.pack(side="left")
+        self.page_name.trace_add("write", lambda *_: self._typed("name", self.page_name))
+        self.page_id.trace_add("write", lambda *_: self._typed("id", self.page_id))
+        for b in self.page_boxes:
+            b.bind("<FocusOut>", lambda _: self._fill())
         self.cv = tk.Canvas(left, bg="#E9E9E6", highlightthickness=0)
         self.cv.pack(fill="both", expand=True)
-        self.cv.bind("<Configure>", lambda _: self.paint())
+        self.cv.bind("<Configure>", lambda _: self._later())
         self.cv.bind("<Button-1>", self._press)
         self.cv.bind("<B1-Motion>", self._move)
         self.cv.bind("<ButtonRelease-1>", self._drop)
-        w.bind("<Delete>", lambda _: self.take_off())
-        w.bind("<Control-z>", lambda _: self.undo())
+        w.bind("<Delete>", lambda e: self._typing(e) or self.take_off())      # Delete in a text field deletes text, not a drawing
+        w.bind("<Control-z>", lambda e: self._typing(e) or self.undo())
         self.refresh()
+
+    # ---- names and IDs -----------------------------------------------------------------------------------------
+    def _field(self, row, text, var, width, spin=False):
+        C = self.C
+        tk.Label(row, text=text, font=self.f["s"], bg=C["card"], fg=C["muted"]).pack(side="left")
+        if spin:
+            e = ttk.Spinbox(row, from_=1, to=999, textvariable=var, width=width, font=self.f["b"])
+        else:
+            e = tk.Entry(row, textvariable=var, width=width, font=self.f["b"], relief="flat", bg=C["bg"], fg=C["text"], highlightthickness=1,
+                         highlightbackground=C["line"], highlightcolor=C["accent"], disabledbackground=C["card"])
+        e.pack(side="left", padx=(6, 12), ipady=2)
+        return e
+
+    @staticmethod
+    def _typing(e):
+        return isinstance(e.widget, (tk.Entry, ttk.Entry))    # a Spinbox and a Combobox are ttk Entries too
+
+    def _rules(self, arr):
+        """The rules in the fields, into an arrangement."""
+        first = self.first.get().strip()
+        arr["name_rule"], arr["id_rule"], arr["first"] = self.name_rule.get().strip() or self.name, self.id_rule.get().strip(), int(first) if first.isdigit() else 1
+        return arr
+
+    def _ruled(self):
+        self.arr = self._rules(dict(self.arr))
+        self._named()
+
+    def _typed(self, what, var):
+        """The name or ID of the page shown was typed: it holds for this page only, an empty one follows the rule again."""
+        if not self.filling and self.arr["pages"]:
+            text = var.get()
+            if text.strip() == pg.titles(self.arr, self.items, self.name, plain=True)[self.page][what == "id"]:
+                text = ""
+            self.arr = pg.set_title(self.arr, self.page, what, text)
+            self._named(False)
+
+    def _unname(self):
+        for what in ("name", "id"):
+            self.arr = pg.set_title(self.arr, self.page, what, "")
+        self._named()
+
+    def _named(self, fill=True):
+        if fill:
+            self._fill()
+        self._own_look()
+        self._state()
+        self._thumbs()
+
+    def _fill(self):
+        """The fields of the page shown."""
+        n = len(self.arr["pages"])
+        name, i = pg.titles(self.arr, self.items, self.name)[self.page] if n else ("", "")
+        self.filling = True
+        for b in self.page_boxes:
+            b.configure(state="normal")
+        self.page_name.set(name)
+        self.page_id.set(i)
+        for b in self.page_boxes:
+            b.configure(state="normal" if n else "disabled")
+        self.filling = False
+        self.page_no.configure(text=f"Page {self.page + 1} of {n}" if n else "No pages")
+        self._own_look()
+
+    def _own_look(self):
+        own = self.arr.get("own", [])
+        if self.page < len(own) and own[self.page]:
+            self.page_rule.pack(side="left", padx=(0, 10), before=self.page_auto)
+        else:
+            self.page_rule.pack_forget()
+        self.page_auto.configure(text="" if self.page_id.get().strip() or not self.arr["pages"] else "Archicad numbers this page")
 
     # ---- state -------------------------------------------------------------------------------------------------
     def _set(self, arr, page=None):
@@ -91,7 +186,7 @@ class Editor:
 
     def undo(self):
         if self.hist:
-            self.arr, self.notes = self.hist.pop(), []
+            self.arr, self.notes = self._rules(self.hist.pop()), []
             self.page = min(self.page, max(len(self.arr["pages"]) - 1, 0))
             self.refresh()
 
@@ -99,7 +194,7 @@ class Editor:
         n = self.per.get()
         arr, left = pg.auto(self.items, self.area, self.key, None if n == "Auto" else int(n), self.sep.get(), self.others)
         self.notes = [f"{a}: {b}" for a, b in left]
-        self._set(arr, 0)
+        self._set(self._rules(arr), 0)
 
     def add_page(self):
         self._set(pg.add_page(self.arr, self.page + 1 if self.arr["pages"] else 0), self.page + 1 if self.arr["pages"] else 0)
@@ -148,12 +243,24 @@ class Editor:
         self.arr["per_page"] = self.per.get() if self.per.get() == "Auto" else int(self.per.get())
         self.arr["separate"] = self.sep.get()
         self.arr.pop("stale", None)
+        self._rules(self.arr)
         self.w.destroy()
         self.on_create(pg.finished(self.arr), self.arr)
 
     # ---- painting ----------------------------------------------------------------------------------------------
     def refresh(self):
-        probs = pg.problems(self.arr, self.items, self.area)
+        self.probs = pg.problems(self.arr, self.items, self.area)
+        self._state()
+        self.top.configure(text=" ".join(self.notes[:4]) or "Drag a drawing to move it, or onto a page on the left to move it there. It snaps to edges, centres and equal "
+                           "distances; hold Shift to move freely. The blue name tags are only in this preview.", fg=self.C["muted"] if not self.arr.get("stale") else self.C["bad"])
+        self._fill()
+        self._tray()
+        self.paint()
+        self._thumbs()
+
+    def _state(self):
+        """The line at the bottom and the main button."""
+        probs = self.probs
         n, bad = len(self.arr["pages"]), pg.reasons(probs)
         C = self.C
         placed = sum(len(p) for p in self.arr["pages"])
@@ -168,15 +275,12 @@ class Editor:
         self.big = set(big)
         if words and not bad:
             self.msg.configure(text=words, fg=C["bad"])
-        ok = not bad and n > 0
-        self.go.configure(text=f"Create {n} layout{'s' * (n != 1)}", state="normal" if ok else "disabled", bg=C["accent"] if ok else C["line"],
+        twice = pg.same_id(pg.titles(self.arr, self.items, self.name))
+        if twice and not bad:
+            self.msg.configure(text=f"Two pages have the ID {twice}. Give each its own, or use # in the ID.", fg=C["bad"])
+        ok = not bad and n > 0 and not twice
+        self.go.configure(text=f"{self.verb} {n} layout{'s' * (n != 1)}", state="normal" if ok else "disabled", bg=C["accent"] if ok else C["line"],
                           highlightbackground=C["accent"] if ok else C["line"])
-        self.top.configure(text=" ".join(self.notes[:4]) or "Drag a drawing to move it, or onto a page on the left to move it there. It snaps to edges, centres and equal "
-                           "distances; hold Shift to move freely. The blue name tags are only in this preview.", fg=C["muted"] if not self.arr.get("stale") else C["bad"])
-        self.probs = probs
-        self._tray()
-        self.paint()
-        self._thumbs()
 
     def _tray(self):
         for c in self.tray.winfo_children():
@@ -233,7 +337,27 @@ class Editor:
         ox, oy, k, pw, ph = self._map()
         return (px - ox) / k, ph - (py - oy) / k
 
+    def _later(self):
+        """While the window is being resized: paint once it stands still."""
+        if self.job:
+            self.w.after_cancel(self.job)
+        self.job = self.w.after(70, self.paint)
+
+    def _picture(self, name, k):
+        """A drawing at k pixels per mm as one smooth picture, made once and kept until the size changes. None: no GDI+ here."""
+        v = self.items[name]
+        w, h = max(round(v["w"] * k), 1), max(round(v["h"] * k), 1)
+        if self.pics.get(name, (0, 0))[:2] != (w, h):
+            s = raster.sheet(w, h)
+            if s is None:
+                return None
+            if not (self.art and self.art(s, name, lambda x, y: (x * k, h - y * k), k, "")):
+                s.create_text(6, 6, anchor="nw", text=f"{name}\n1:{v['scale']}   {v['w']:.0f} x {v['h']:.0f} mm", font=(self.f["s"][0], -round(12 * self.k)), fill=self.C["muted"])
+            self.pics[name] = w, h, s.image(self.cv)
+        return self.pics[name][2]
+
     def paint(self):
+        self.job = None
         c, C = self.cv, self.C
         c.delete("all")
         m = self._map()
@@ -258,9 +382,13 @@ class Editor:
             v = self.items[p["name"]]
             red = p["name"] in bad
             tag = f"d{i}"
-            c.create_rectangle(X(p["x"]), Y(p["y"] + v["h"]), X(p["x"] + v["w"]), Y(p["y"]), fill="#FBE4E4" if red else "#FFFFFF", outline="", tags=tag)
-            got = False
-            if self.art:
+            pic = self._picture(p["name"], k)
+            if pic:
+                c.create_image(X(p["x"]), Y(p["y"] + v["h"]), image=pic, anchor="nw", tags=tag)
+            else:
+                c.create_rectangle(X(p["x"]), Y(p["y"] + v["h"]), X(p["x"] + v["w"]), Y(p["y"]), fill="#FFFFFF", outline="", tags=tag)
+            got = bool(pic)
+            if self.art and not got:
                 got = self.art(c, p["name"], lambda x, y, p=p: (X(p["x"] + x), Y(p["y"] + y)), k, tag)
             if not got:
                 c.create_text(X(p["x"]) + 6, Y(p["y"] + v["h"]) + 6, anchor="nw", text=f"{p['name']}\n1:{v['scale']}   {v['w']:.0f} x {v['h']:.0f} mm", font=self.f["s"],
@@ -270,7 +398,7 @@ class Editor:
                                width=3 if red or sel else 1, tags=tag)
             self.boxes.append((p["name"], tag))
             self._tag(X(p["x"]), Y(p["y"]), f"{p['name']}  1:{v['scale']}", C["bad"] if red else C["accent"], tag)
-        c.create_text(10, 8, anchor="nw", text=f"Page {self.page + 1} of {len(self.arr['pages'])}   {self.master['name']}   free area {a[2] - a[0]:.0f} x {a[3] - a[1]:.0f} mm",
+        c.create_text(10, 8, anchor="nw", text=f"{self.master['name']}   free area {a[2] - a[0]:.0f} x {a[3] - a[1]:.0f} mm",
                       font=self.f["bb"], fill=C["text"])
 
     def _tag(self, x, y, text, fill, tag):
@@ -329,6 +457,7 @@ class Editor:
         w = int(150 * self.k)
         self.th_rows, y = [], 8
         pw, ph = self.master["size"]
+        names = pg.titles(self.arr, self.items, self.name)
         for i, page in enumerate(self.arr["pages"]):
             h = self._thumb_h(w)
             s = w / pw
@@ -343,7 +472,7 @@ class Editor:
                                    fill="#F2C9C9" if p["name"] in bad else "#C9D8EE", outline=C["bad"] if p["name"] in bad else C["accent"])
                 c.create_text(10 + (p["x"] + v["w"] / 2) * s, y + (ph - p["y"] - v["h"] / 2) * s, text=p["name"], font=self.f["s"], fill=C["text"],
                               width=max(v["w"] * s - 2, 30), justify="center")
-            c.create_text(10, y + h + 3, anchor="nw", text=f"Page {i + 1}  ({len(page)})" + ("  empty" if not page else ""), font=self.f["s"], fill=C["text"])
+            c.create_text(10, y + h + 3, anchor="nw", text=self._short(f"{names[i][1] or i + 1}  {names[i][0]}", w), font=self.f["s"], fill=C["text"])
             self.th_rows.append((y, y + h + 20))
             y += h + 26
         self.th_new = (y, y + int(38 * self.k))               # click it, or drop a drawing on it
@@ -351,6 +480,11 @@ class Editor:
         c.create_text(10 + w / 2, sum(self.th_new) / 2, text="+ New page", font=self.f["b"], fill=C["muted"])
         y = self.th_new[1] + 8
         c.configure(scrollregion=(0, 0, 1, y))
+
+    def _short(self, text, w):
+        """Cut to the width of a thumbnail."""
+        n = int(w / (6 * self.k))
+        return text if len(text) <= n else text[:n - 3] + "..."
 
     def _thumb_at(self, py):
         py = self.th.canvasy(py)
@@ -389,8 +523,15 @@ class Editor:
             self._thumbs()
 
     def _move(self, e):
-        d = self.drag
-        if not d:
+        """The mouse sends more steps than the screen shows: only the newest is worked out."""
+        if self.drag:
+            if self.last is None:
+                self.w.after(12, self._step)
+            self.last = e
+
+    def _step(self):
+        d, e, self.last = self.drag, self.last, None
+        if not d or not e:
             return
         x, y = self._mm(e.x, e.y)
         nx, ny, guides = x - d["dx"], y - d["dy"], []
@@ -405,6 +546,7 @@ class Editor:
         self._target(e, d["name"])
 
     def _drop(self, e):
+        self._step()
         d, self.drag = self.drag, None
         self.cv.delete("guide")
         self.th.delete("target")

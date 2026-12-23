@@ -8,11 +8,14 @@ Every operation returns a new arrangement; nothing is moved or packed unless ask
 from __future__ import annotations
 
 import copy
+import re
 
 from . import sheets
 
 EPS = 1e-6
 SNAP = 3.0                                                    # mm
+KINDS = {"plan": "Plans", "elevation": "Elevations", "section": "Sections", "detail": "Details", "iso": "Isometrics", "schedule": "Schedules"}
+RULES = ("name_rule", "id_rule", "first")
 
 
 def auto(items, area, key="", per_page=None, separate=True, others=()):
@@ -195,7 +198,9 @@ def put_on(arr, items, area, name, page):
 
 def add_page(arr, at=None):
     a = _copy(arr)
-    a["pages"].insert(len(a["pages"]) if at is None else at, [])
+    at = len(a["pages"]) if at is None else at
+    _own(a).insert(at, {})
+    a["pages"].insert(at, [])
     return a
 
 
@@ -204,6 +209,7 @@ def remove_page(arr, i):
     if arr["pages"][i]:
         raise ValueError("Only an empty page can be deleted: move its drawings off first")
     a = _copy(arr)
+    _own(a).pop(i)
     del a["pages"][i]
     return a
 
@@ -211,14 +217,54 @@ def remove_page(arr, i):
 def drop_page(arr, i):
     """Remove page i; its drawings go to the tray, never lost."""
     a = _copy(arr)
+    _own(a).pop(i)
     a["tray"] += [p["name"] for p in a["pages"].pop(i)]
     return a
 
 
 def move_page(arr, i, j):
     a = _copy(arr)
+    own = _own(a)
+    own.insert(j, own.pop(i))
     a["pages"].insert(j, a["pages"].pop(i))
     return a
+
+
+# ---- names and IDs of the layouts --------------------------------------------------------------------------------------
+def _own(arr):
+    """What was typed for single pages: one {name, id} per page, in step with the pages. An older arrangement has none."""
+    own = arr.setdefault("own", [])
+    own += [{} for _ in range(len(arr["pages"]) - len(own))]
+    return own
+
+
+def titles(arr, items, name="Layout #", plain=False):
+    """[(name, ID)] per page; an empty ID means Archicad numbers the layout. The rules hold for every page: # is the page number
+    (## with a zero in front), <type> what is on the page. A name or ID typed for one page wins, unless `plain`."""
+    out, own = [], arr.get("own", [])
+    for i, page in enumerate(arr["pages"]):
+        kinds = {items[p["name"]]["kind"] for p in page if p["name"] in items}
+        word = KINDS.get(next(iter(kinds)), "Drawings") if len(kinds) == 1 else "Drawings"
+        fill = lambda t: re.sub("#+", lambda m: str(i + arr.get("first", 1)).zfill(len(m[0])), t).replace("<type>", word).strip()   # noqa: E731, B023
+        mine = own[i] if i < len(own) and not plain else {}
+        out.append((mine.get("name") or fill(arr.get("name_rule") or name), mine.get("id") or fill(arr.get("id_rule") or "")))
+    return out
+
+
+def set_title(arr, i, what, text):
+    """Type a name or ID ("name" | "id") for page i; an empty text gives the page back to the rule."""
+    a = _copy(arr)
+    own = _own(a)[i]
+    own.pop(what, None)
+    if text.strip():
+        own[what] = text.strip()
+    return a
+
+
+def same_id(names):
+    """The first ID two pages share, or ""."""
+    ids = [d for _, d in names if d]
+    return next((d for d in ids if ids.count(d) > 1), "")
 
 
 def reconcile(saved, items, area, key):

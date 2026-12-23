@@ -374,7 +374,7 @@ def layout_label(title, project):
 
 
 def layouts_only(ac: Tapir, model, project: str, title: str, master: dict, area, others=(), tell=lambda t, p=None: None,
-                 names: dict | None = None, pages=None, arrangement=None) -> dict:
+                 names: dict | None = None, pages=None, arrangement=None, titles=None) -> dict:
     """Make layouts of the views already in the View Map, without drawing again, on `pages` (the user's arrangement from the
     window; None = automatic by kind). `arrangement` is saved in the manifest. Uses the record of the last draw.
     `names`: the dimension and label layer names, as for draw_all. Archicad cannot delete an element on a hidden layer
@@ -401,7 +401,7 @@ def layouts_only(ac: Tapir, model, project: str, title: str, master: dict, area,
             _use(ac, own)
     try:
         sh.make_layouts(ac, manifest, master, area, layout_label(title, project), report, tell, others, pages,
-                        lambda: path.write_text(json.dumps(manifest, indent=1), "utf-8"))
+                        lambda: path.write_text(json.dumps(manifest, indent=1), "utf-8"), titles)
         if arrangement:
             manifest["arrangement"] = arrangement
     finally:
@@ -423,6 +423,15 @@ def _record(model, project, title) -> tuple[Path, dict]:
             raise TapirError("Nothing has been drawn for this object yet")
         path = max(found, key=lambda f: f.stat().st_mtime)
     return path, json.loads(path.read_text("utf-8"))
+
+
+def planned(model, todo) -> list[dict]:
+    """The views as sheets.views_of gives them, before anything is drawn: the same windows and scales the draw will record."""
+    recs = {}
+    for view, shown, drawing in todo:
+        recs[view.name] = {"name": view.name, "kind": view.kind, "scale": drawing.scale, "saved_view": "-", "window": _window(Frame(model, view, shown), shown, drawing),
+                           "floor_v": None if view.kind == "plan" else shown.v0 / 1000}
+    return sh.views_of({"views": recs})
 
 
 def layout_state(model, project: str, title: str):
@@ -652,7 +661,7 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
             _isos(ac, model, todo, isos, title, letters, look_, names, manifest, report, save, tell)
         save()
         if had_sheets and not layouts:                        # a redraw replaces the views, and their Drawings go with them
-            report["failed"].append("the layouts made earlier are empty now: click Create layouts to fill them again")
+            report["failed"].append("the layouts made earlier are empty now: click Layout preview to fill them again")
     finally:
         save()
         put_back()

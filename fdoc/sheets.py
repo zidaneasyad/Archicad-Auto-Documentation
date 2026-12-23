@@ -244,10 +244,11 @@ def _remove_layouts(ac, guids, report):
     return [g for g in guids if g in have]
 
 
-def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, report: dict, tell=lambda t, p=None: None, others=(), pages=None, save=lambda: None) -> None:
+def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, report: dict, tell=lambda t, p=None: None, others=(), pages=None, save=lambda: None, titles=None) -> None:
     """Put the views of the manifest on layouts of `master`: on `pages` (the user's arrangement, [[{name, x, y}]], empty pages
     allowed) or, without, packed into `area` by kind. A rerun with the same master reuses FDOC's own
     layouts of this set; another master gets new layouts and the old ones go. Only what the manifest lists is ever deleted.
+    `titles`: [(name, ID)] per page, an empty ID leaves the number to Archicad; None = `label` and the page number.
     `save` writes the manifest after every step, so an interrupted run leaves nothing that FDOC does not know as its own."""
     items = views_of(manifest)
     if not items:
@@ -257,13 +258,19 @@ def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, repo
     for v in [v for v in items if v["saved"]["guid"] not in view_map]:
         report["failed"].append(f"{v['name']}: its saved view is gone from the View Map; draw it again")
     items = [v for v in items if v["saved"]["guid"] in view_map]
+    if not items:                                             # before anything of the last run is taken away
+        raise TapirError("The saved views of this set are gone from the View Map: draw them again first")
     if pages is None:
         pages, left = pack(items, area, GAP, others, None, True)
         report["failed"] += [f"{n}: {why}" for n, why in left]
     else:
         have_names = {v["name"] for v in items}
-        pages = [[p for p in pg if p["name"] in have_names] for pg in pages]
+        titles = titles or [(f"{label} {k + 1}", "") for k in range(len(pages))]
+        got = [([p for p in pg if p["name"] in have_names], t, bool(pg)) for pg, t in zip(pages, titles)]
+        got = [g for g in got if g[0] or not g[2]]             # a page whose drawings could not be made is not a blank page
+        pages, titles = [g[0] for g in got], [g[1] for g in got]
         left = [n for n in have_names if not any(p["name"] == n for pg in pages for p in pg)]
+    titles = titles or [(f"{label} {k + 1}", "") for k in range(len(pages))]
     old = [g for g in manifest.get("layouts", []) if g in have]
     stale = [g for g in manifest.get("old_layouts", []) if g in have]      # an earlier run could not delete these: never reused
     was = manifest.get("layout_master", {}).get("key") or f"{BLANK}|{BLANK_SIZE[0]:g}x{BLANK_SIZE[1]:g}"      # layouts of the old A4 route
@@ -279,7 +286,7 @@ def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, repo
             made.append({"guid": keep[k]})
             continue
         tell(f"Making layout {k + 1} of {len(pages)} on {master['name']}...", .2 + .3 * k / len(pages))
-        data = {"layoutName": f"{label} {k + 1}", "position": "last"}
+        data = {"layoutName": titles[k][0], "position": "last"}
         if master["nav"]:
             data["masterNavigatorItemId"] = master["nav"]
         else:                                                 # FDOC's own blank master, made by the first layout that names it
@@ -297,6 +304,11 @@ def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, repo
     manifest["layouts"], manifest["old_layouts"] = [m["guid"] for m in made], spare
     manifest["layout_master"] = {"name": master["name"], "key": key(master), "area": [round(c, 1) for c in area]}
     save()
+    if made:                                                  # reused layouts too: the names may have changed
+        res = ac.call("SetLayoutSettings", {"layoutsData": [{"layoutDatabaseId": m, "layoutName": n, "customLayoutNumbering": bool(i), "customLayoutNumber": i}
+                                                            for m, (n, i) in zip(made, titles)]}).get("executionResults", [])
+        report["failed"] += [f"name or ID of layout {n!r} refused: {r.get('error', {}).get('message', '')[:140]}"
+                             for r, (n, _) in zip(res, titles) if not r.get("success")]
     drawn = 0
     for k, page in enumerate(pages):
         data = []
@@ -315,9 +327,9 @@ def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, repo
             else:
                 report["failed"].append(f"drawing {d['name']}: {str(r.get('error'))[:160]}")
         save()
-    if manifest["drawings"]:                                  # black and white on the sheet
+    if manifest["drawings"]:                                  # the colours of the saved view, as in the View Map
         ac.call("SetDetailsOfElements", {"elementsWithDetails": [{"elementId": {"guid": g}, "details": {
-            "typeSpecificDetails": {"colorMode": "BlackAndWhite", "titleLibraryPartIndex": 0}}} for g in manifest["drawings"]]})
+            "typeSpecificDetails": {"colorMode": "OriginalColors", "titleLibraryPartIndex": 0}}} for g in manifest["drawings"]]})
     if spare:
         tell("Removing FDOC's old layouts...", .9)
         manifest["old_layouts"] = _remove_layouts(ac, spare, report)

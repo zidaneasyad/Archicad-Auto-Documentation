@@ -21,8 +21,12 @@ and puts the views on layouts. The older script below draws the MSQM minibar onl
 
 ## Layouts
 - Choose the master layout on the **Layouts** page. The blue area shows where drawings may go; drag its edges.
-- **Create layouts** arranges views that are already drawn. A page editor opens first: drag drawings within a page or to
-  another page, snap, centre, space evenly, add or delete pages. Kinds of drawings are not mixed on a page.
+- **Layout preview** opens the page editor, before or after drawing: drag drawings within a page or to another page, snap,
+  centre, space evenly, add or delete pages. Kinds of drawings are not mixed on a page. Before the first draw its button
+  draws the views and then makes the layouts.
+- Layout names and IDs are set there: one rule for all pages (`#` = page number, `##` = 01, `<type>` = Plans, Elevations ...),
+  or a name and ID typed for one page. Without an ID Archicad numbers the layout.
+- Drawings on the layouts keep the colours of their saved views.
 - FDOC warns when a drawing does not fit the page. It never changes a scale by itself.
 - **IFC type** sets the type of all selected elements, by their classification, when you draw.
 

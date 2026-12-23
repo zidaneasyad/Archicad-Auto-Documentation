@@ -2082,10 +2082,11 @@ def _remove_layouts(ac, guids, report):
     return [g for g in guids if g in have]
 
 
-def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, report: dict, tell=lambda t, p=None: None, others=(), pages=None, save=lambda: None) -> None:
+def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, report: dict, tell=lambda t, p=None: None, others=(), pages=None, save=lambda: None, titles=None) -> None:
     """Put the views of the manifest on layouts of `master`: on `pages` (the user's arrangement, [[{name, x, y}]], empty pages
     allowed) or, without, packed into `area` by kind. A rerun with the same master reuses FDOC's own
     layouts of this set; another master gets new layouts and the old ones go. Only what the manifest lists is ever deleted.
+    `titles`: [(name, ID)] per page, an empty ID leaves the number to Archicad; None = `label` and the page number.
     `save` writes the manifest after every step, so an interrupted run leaves nothing that FDOC does not know as its own."""
     items = views_of(manifest)
     if not items:
@@ -2095,13 +2096,19 @@ def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, repo
     for v in [v for v in items if v["saved"]["guid"] not in view_map]:
         report["failed"].append(f"{v['name']}: its saved view is gone from the View Map; draw it again")
     items = [v for v in items if v["saved"]["guid"] in view_map]
+    if not items:                                             # before anything of the last run is taken away
+        raise TapirError("The saved views of this set are gone from the View Map: draw them again first")
     if pages is None:
         pages, left = pack(items, area, GAP, others, None, True)
         report["failed"] += [f"{n}: {why}" for n, why in left]
     else:
         have_names = {v["name"] for v in items}
-        pages = [[p for p in pg if p["name"] in have_names] for pg in pages]
+        titles = titles or [(f"{label} {k + 1}", "") for k in range(len(pages))]
+        got = [([p for p in pg if p["name"] in have_names], t, bool(pg)) for pg, t in zip(pages, titles)]
+        got = [g for g in got if g[0] or not g[2]]             # a page whose drawings could not be made is not a blank page
+        pages, titles = [g[0] for g in got], [g[1] for g in got]
         left = [n for n in have_names if not any(p["name"] == n for pg in pages for p in pg)]
+    titles = titles or [(f"{label} {k + 1}", "") for k in range(len(pages))]
     old = [g for g in manifest.get("layouts", []) if g in have]
     stale = [g for g in manifest.get("old_layouts", []) if g in have]      # an earlier run could not delete these: never reused
     was = manifest.get("layout_master", {}).get("key") or f"{BLANK}|{BLANK_SIZE[0]:g}x{BLANK_SIZE[1]:g}"      # layouts of the old A4 route
@@ -2117,7 +2124,7 @@ def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, repo
             made.append({"guid": keep[k]})
             continue
         tell(f"Making layout {k + 1} of {len(pages)} on {master['name']}...", .2 + .3 * k / len(pages))
-        data = {"layoutName": f"{label} {k + 1}", "position": "last"}
+        data = {"layoutName": titles[k][0], "position": "last"}
         if master["nav"]:
             data["masterNavigatorItemId"] = master["nav"]
         else:                                                 # FDOC's own blank master, made by the first layout that names it
@@ -2135,6 +2142,11 @@ def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, repo
     manifest["layouts"], manifest["old_layouts"] = [m["guid"] for m in made], spare
     manifest["layout_master"] = {"name": master["name"], "key": key(master), "area": [round(c, 1) for c in area]}
     save()
+    if made:                                                  # reused layouts too: the names may have changed
+        res = ac.call("SetLayoutSettings", {"layoutsData": [{"layoutDatabaseId": m, "layoutName": n, "customLayoutNumbering": bool(i), "customLayoutNumber": i}
+                                                            for m, (n, i) in zip(made, titles)]}).get("executionResults", [])
+        report["failed"] += [f"name or ID of layout {n!r} refused: {r.get('error', {}).get('message', '')[:140]}"
+                             for r, (n, _) in zip(res, titles) if not r.get("success")]
     drawn = 0
     for k, page in enumerate(pages):
         data = []
@@ -2153,9 +2165,9 @@ def make_layouts(ac: Tapir, manifest: dict, master: dict, area, label: str, repo
             else:
                 report["failed"].append(f"drawing {d['name']}: {str(r.get('error'))[:160]}")
         save()
-    if manifest["drawings"]:                                  # black and white on the sheet
+    if manifest["drawings"]:                                  # the colours of the saved view, as in the View Map
         ac.call("SetDetailsOfElements", {"elementsWithDetails": [{"elementId": {"guid": g}, "details": {
-            "typeSpecificDetails": {"colorMode": "BlackAndWhite", "titleLibraryPartIndex": 0}}} for g in manifest["drawings"]]})
+            "typeSpecificDetails": {"colorMode": "OriginalColors", "titleLibraryPartIndex": 0}}} for g in manifest["drawings"]]})
     if spare:
         tell("Removing FDOC's old layouts...", .9)
         manifest["old_layouts"] = _remove_layouts(ac, spare, report)
@@ -2174,11 +2186,14 @@ Every operation returns a new arrangement; nothing is moved or packed unless ask
 from __future__ import annotations
 
 import copy
+import re
 
 from . import sheets
 
 EPS = 1e-6
 SNAP = 3.0                                                    # mm
+KINDS = {"plan": "Plans", "elevation": "Elevations", "section": "Sections", "detail": "Details", "iso": "Isometrics", "schedule": "Schedules"}
+RULES = ("name_rule", "id_rule", "first")
 
 
 def auto(items, area, key="", per_page=None, separate=True, others=()):
@@ -2361,7 +2376,9 @@ def put_on(arr, items, area, name, page):
 
 def add_page(arr, at=None):
     a = _copy(arr)
-    a["pages"].insert(len(a["pages"]) if at is None else at, [])
+    at = len(a["pages"]) if at is None else at
+    _own(a).insert(at, {})
+    a["pages"].insert(at, [])
     return a
 
 
@@ -2370,6 +2387,7 @@ def remove_page(arr, i):
     if arr["pages"][i]:
         raise ValueError("Only an empty page can be deleted: move its drawings off first")
     a = _copy(arr)
+    _own(a).pop(i)
     del a["pages"][i]
     return a
 
@@ -2377,14 +2395,54 @@ def remove_page(arr, i):
 def drop_page(arr, i):
     """Remove page i; its drawings go to the tray, never lost."""
     a = _copy(arr)
+    _own(a).pop(i)
     a["tray"] += [p["name"] for p in a["pages"].pop(i)]
     return a
 
 
 def move_page(arr, i, j):
     a = _copy(arr)
+    own = _own(a)
+    own.insert(j, own.pop(i))
     a["pages"].insert(j, a["pages"].pop(i))
     return a
+
+
+# ---- names and IDs of the layouts --------------------------------------------------------------------------------------
+def _own(arr):
+    """What was typed for single pages: one {name, id} per page, in step with the pages. An older arrangement has none."""
+    own = arr.setdefault("own", [])
+    own += [{} for _ in range(len(arr["pages"]) - len(own))]
+    return own
+
+
+def titles(arr, items, name="Layout #", plain=False):
+    """[(name, ID)] per page; an empty ID means Archicad numbers the layout. The rules hold for every page: # is the page number
+    (## with a zero in front), <type> what is on the page. A name or ID typed for one page wins, unless `plain`."""
+    out, own = [], arr.get("own", [])
+    for i, page in enumerate(arr["pages"]):
+        kinds = {items[p["name"]]["kind"] for p in page if p["name"] in items}
+        word = KINDS.get(next(iter(kinds)), "Drawings") if len(kinds) == 1 else "Drawings"
+        fill = lambda t: re.sub("#+", lambda m: str(i + arr.get("first", 1)).zfill(len(m[0])), t).replace("<type>", word).strip()   # noqa: E731, B023
+        mine = own[i] if i < len(own) and not plain else {}
+        out.append((mine.get("name") or fill(arr.get("name_rule") or name), mine.get("id") or fill(arr.get("id_rule") or "")))
+    return out
+
+
+def set_title(arr, i, what, text):
+    """Type a name or ID ("name" | "id") for page i; an empty text gives the page back to the rule."""
+    a = _copy(arr)
+    own = _own(a)[i]
+    own.pop(what, None)
+    if text.strip():
+        own[what] = text.strip()
+    return a
+
+
+def same_id(names):
+    """The first ID two pages share, or ""."""
+    ids = [d for _, d in names if d]
+    return next((d for d in ids if ids.count(d) > 1), "")
 
 
 def reconcile(saved, items, area, key):
@@ -2803,7 +2861,7 @@ def layout_label(title, project):
 
 
 def layouts_only(ac: Tapir, model, project: str, title: str, master: dict, area, others=(), tell=lambda t, p=None: None,
-                 names: dict | None = None, pages=None, arrangement=None) -> dict:
+                 names: dict | None = None, pages=None, arrangement=None, titles=None) -> dict:
     """Make layouts of the views already in the View Map, without drawing again, on `pages` (the user's arrangement from the
     window; None = automatic by kind). `arrangement` is saved in the manifest. Uses the record of the last draw.
     `names`: the dimension and label layer names, as for draw_all. Archicad cannot delete an element on a hidden layer
@@ -2830,7 +2888,7 @@ def layouts_only(ac: Tapir, model, project: str, title: str, master: dict, area,
             _use(ac, own)
     try:
         sh.make_layouts(ac, manifest, master, area, layout_label(title, project), report, tell, others, pages,
-                        lambda: path.write_text(json.dumps(manifest, indent=1), "utf-8"))
+                        lambda: path.write_text(json.dumps(manifest, indent=1), "utf-8"), titles)
         if arrangement:
             manifest["arrangement"] = arrangement
     finally:
@@ -2852,6 +2910,15 @@ def _record(model, project, title) -> tuple[Path, dict]:
             raise TapirError("Nothing has been drawn for this object yet")
         path = max(found, key=lambda f: f.stat().st_mtime)
     return path, json.loads(path.read_text("utf-8"))
+
+
+def planned(model, todo) -> list[dict]:
+    """The views as sheets.views_of gives them, before anything is drawn: the same windows and scales the draw will record."""
+    recs = {}
+    for view, shown, drawing in todo:
+        recs[view.name] = {"name": view.name, "kind": view.kind, "scale": drawing.scale, "saved_view": "-", "window": _window(Frame(model, view, shown), shown, drawing),
+                           "floor_v": None if view.kind == "plan" else shown.v0 / 1000}
+    return sh.views_of({"views": recs})
 
 
 def layout_state(model, project: str, title: str):
@@ -3081,7 +3148,7 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
             _isos(ac, model, todo, isos, title, letters, look_, names, manifest, report, save, tell)
         save()
         if had_sheets and not layouts:                        # a redraw replaces the views, and their Drawings go with them
-            report["failed"].append("the layouts made earlier are empty now: click Create layouts to fill them again")
+            report["failed"].append("the layouts made earlier are empty now: click Layout preview to fill them again")
     finally:
         save()
         put_back()
@@ -3452,6 +3519,145 @@ def annotate(ac: Tapir, model, pr: Projection, st: dict, labels, scale: float, r
     return lay["window"]
 '''
 
+# ---------------------------------------- fdoc/raster.py
+SOURCE["raster"] = r'''"""A drawing as one smooth picture. `sheet(w, h)` gives something that takes the same create_line, create_polygon, create_text ...
+calls as a tkinter Canvas, but paints them with edge smoothing into a bitmap (GDI+, part of Windows, nothing to install).
+The layout window then moves one picture instead of thousands of canvas lines. None where GDI+ is missing (macOS): the caller
+draws on the canvas itself, which is already smooth there."""
+from __future__ import annotations
+
+import ctypes
+import sys
+import tkinter as tk
+from ctypes import byref, c_float, c_int, c_uint, c_void_p
+
+_gdi = None
+ANCHOR = {"n": (1, 0), "s": (1, 2), "w": (0, 1), "e": (2, 1), "center": (1, 1), "nw": (0, 0), "ne": (2, 0), "sw": (0, 2), "se": (2, 2)}
+
+
+def _start():
+    global _gdi
+    if _gdi is None:
+        _gdi = False
+        if sys.platform == "win32":
+            class Startup(ctypes.Structure):
+                _fields_ = [("version", c_uint), ("debug", c_void_p), ("no_thread", c_int), ("no_codecs", c_int)]
+            try:
+                g, token = ctypes.WinDLL("gdiplus"), ctypes.c_size_t()
+                if g.GdiplusStartup(byref(token), byref(Startup(1, None, 0, 0)), None) == 0:
+                    _gdi = g
+            except (OSError, AttributeError):
+                pass
+    return _gdi
+
+
+def sheet(w, h, paper="#FFFFFF"):
+    g = _start()
+    return Sheet(g, max(int(w), 1), max(int(h), 1), paper) if g else None
+
+
+def _argb(c):
+    return c_uint(0xFF000000 | int(c[1:7], 16))
+
+
+class Sheet:
+    def __init__(self, g, w, h, paper):
+        self.g, self.w, self.h, self.stride = g, w, h, (w * 3 + 3) // 4 * 4
+        self.buf, self.bmp, self.gr, self.fonts = ctypes.create_string_buffer(self.stride * h), c_void_p(), c_void_p(), {}
+        g.GdipCreateBitmapFromScan0(w, h, self.stride, 0x21808, self.buf, byref(self.bmp))      # 24 bit colour
+        if g.GdipGetImageGraphicsContext(self.bmp, byref(self.gr)):
+            raise OSError("GDI+ could not make the picture")
+        g.GdipSetSmoothingMode(self.gr, 4)                    # smooth edges
+        g.GdipSetTextRenderingHint(self.gr, 4)
+        g.GdipGraphicsClear(self.gr, _argb(paper))
+
+    def _pen(self, fill, width, dash, square=False):
+        p = c_void_p()
+        self.g.GdipCreatePen1(_argb(fill), c_float(max(width, 1)), 2, byref(p))
+        if dash:
+            self.g.GdipSetPenDashArray(p, (c_float * len(dash))(*(d / max(width, 1) for d in dash)), len(dash))
+        if square:
+            self.g.GdipSetPenLineCap197819(p, 1, 1, 0)
+        return p
+
+    def _brush(self, fill):
+        b = c_void_p()
+        self.g.GdipCreateSolidFill(_argb(fill), byref(b))
+        return b
+
+    def create_line(self, *c, fill="#000000", width=1, dash=None, capstyle="", tags=None):
+        p = self._pen(fill, width, dash, capstyle == "projecting")
+        self.g.GdipDrawLines(self.gr, p, (c_float * len(c))(*c), len(c) // 2)
+        self.g.GdipDeletePen(p)
+
+    def create_polygon(self, *c, fill="", outline="", width=1, tags=None):
+        c = c[0] if len(c) == 1 else c
+        pts = (c_float * len(c))(*c)
+        if fill:
+            b = self._brush(fill)
+            self.g.GdipFillPolygon(self.gr, b, pts, len(c) // 2, 0)
+            self.g.GdipDeleteBrush(b)
+        if outline:
+            p = self._pen(outline, width, None)
+            self.g.GdipDrawPolygon(self.gr, p, pts, len(c) // 2)
+            self.g.GdipDeletePen(p)
+
+    def _shape(self, name, c, fill, outline, width, dash):
+        x, y, r, t = min(c[0], c[2]), min(c[1], c[3]), abs(c[2] - c[0]), abs(c[3] - c[1])
+        box = [c_float(v) for v in (x, y, r, t)]
+        if fill:
+            b = self._brush(fill)
+            getattr(self.g, "GdipFill" + name)(self.gr, b, *box)
+            self.g.GdipDeleteBrush(b)
+        if outline:
+            p = self._pen(outline, width, dash)
+            getattr(self.g, "GdipDraw" + name)(self.gr, p, *box)
+            self.g.GdipDeletePen(p)
+
+    def create_rectangle(self, *c, fill="", outline="#000000", width=1, dash=None, tags=None):
+        self._shape("Rectangle", c, fill, outline, width, dash)
+
+    def create_oval(self, *c, fill="", outline="#000000", width=1, dash=None, tags=None):
+        self._shape("Ellipse", c, fill, outline, width, dash)
+
+    def _font(self, font):
+        if font not in self.fonts:
+            fam, f = c_void_p(), c_void_p()
+            if self.g.GdipCreateFontFamilyFromName(ctypes.c_wchar_p(font[0]), None, byref(fam)):
+                self.g.GdipGetGenericFontFamilySansSerif(byref(fam))
+            self.g.GdipCreateFont(fam, c_float(abs(font[1])), int("bold" in font[2:]), 2, byref(f))          # size in pixels
+            self.g.GdipDeleteFontFamily(fam)
+            self.fonts[font] = f
+        return self.fonts[font]
+
+    def create_text(self, x, y, text="", fill="#000000", font=("Arial", -10), anchor="center", angle=0, justify=None, tags=None):
+        g, form, b = self.g, c_void_p(), self._brush(fill)
+        g.GdipCreateStringFormat(0x5000, 0, byref(form))      # never wrapped, never cut
+        g.GdipSetStringFormatAlign(form, ANCHOR[anchor][0])
+        g.GdipSetStringFormatLineAlign(form, ANCHOR[anchor][1])
+        g.GdipTranslateWorldTransform(self.gr, c_float(x), c_float(y), 0)
+        g.GdipRotateWorldTransform(self.gr, c_float(-angle), 0)
+        g.GdipDrawString(self.gr, ctypes.c_wchar_p(text), -1, self._font(tuple(font)), byref((c_float * 4)()), form, b)
+        g.GdipResetWorldTransform(self.gr)
+        g.GdipDeleteStringFormat(form)
+        g.GdipDeleteBrush(b)
+
+    def image(self, master):
+        """The finished picture for a Canvas. The sheet is spent after it."""
+        g = self.g
+        g.GdipFlush(self.gr, 1)
+        for f in self.fonts.values():
+            g.GdipDeleteFont(f)
+        g.GdipDeleteGraphics(self.gr)
+        g.GdipDisposeImage(self.bmp)
+        row, raw = self.w * 3, self.buf.raw
+        if row != self.stride:
+            raw = b"".join(raw[i * self.stride:i * self.stride + row] for i in range(self.h))
+        rgb = bytearray(row * self.h)
+        rgb[0::3], rgb[1::3], rgb[2::3] = raw[2:row * self.h:3], raw[1:row * self.h:3], raw[0:row * self.h:3]
+        return tk.PhotoImage(master=master, data=b"P6 %d %d 255\n" % (self.w, self.h) + bytes(rgb), format="ppm")
+'''
+
 # ---------------------------------------- fdoc/editor.py
 SOURCE["editor"] = r'''"""The "Arrange layouts" window: thumbnails of the pages, the chosen page at true size on its master, a tray for drawings that
 are not on any sheet. The arrangement itself lives in fdoc/pages.py (pure); this file only shows it and turns mouse moves into
@@ -3463,19 +3669,21 @@ import tkinter as tk
 from tkinter import ttk
 
 from . import pages as pg
-from . import sheets
+from . import raster, sheets
 
 PER = ("Auto", "1", "2", "3", "4", "6")
 
 
 class Editor:
-    def __init__(self, app, items, master, area, arr, notes, others, on_create, art=None):
+    def __init__(self, app, items, master, area, arr, notes, others, on_create, art=None, name="Layout #", verb="Create"):
         """items: {name: view dict}; arr: the arrangement to start from; art(canvas, name, pt, z, tag) draws the real linework of a view
-        (pt maps mm from the window's lower left corner to canvas pixels, z = pixels per mm, items get `tag`); False when it has none."""
+        (pt maps mm from the window's lower left corner to canvas pixels, z = pixels per mm, items get `tag`); False when it has none.
+        name: how layouts are called until a rule is typed; verb: what the main button does with the layouts."""
         self.app, self.C, self.f, self.k = app, app.C, app.f, app.k
         self.items, self.master, self.area, self.others, self.on_create, self.art = items, master, list(area), others, on_create, art
         self.arr, self.hist, self.page, self.sel, self.notes, self.drag = arr, [], 0, None, list(notes), None
-        self.key = sheets.key(master)
+        self.key, self.name, self.verb = sheets.key(master), name, verb
+        self.pics, self.job, self.last, self.view, self.boxes, self.filling = {}, None, None, None, [], False    # pics: each drawing as one smooth picture
         C = self.C
         w = tk.Toplevel(app.root, bg=C["bg"])
         self.w = w
@@ -3497,6 +3705,17 @@ class Editor:
         for text, cmd in (("Arrange again", self.arrange_again), ("Undo", self.undo), ("Center", lambda: self.tidy(pg.centre)),
                           ("Space evenly", lambda: self.tidy(pg.space_evenly)), ("Take off sheets", self.take_off)):
             app.button(row, text, cmd, small=True).pack(side="left", padx=3)
+        row = tk.Frame(bar, bg=C["card"])                     # names and IDs of all pages
+        row.pack(fill="x", padx=10, pady=(0, 8))
+        self.name_rule, self.id_rule = tk.StringVar(value=arr.get("name_rule") or name), tk.StringVar(value=arr.get("id_rule", ""))
+        self.first, self.page_name, self.page_id = tk.StringVar(value=str(arr.get("first", 1))), tk.StringVar(), tk.StringVar()
+        self._field(row, "Name of all pages", self.name_rule, 30)
+        self._field(row, "ID", self.id_rule, 11)
+        self._field(row, "First number", self.first, 4, True)
+        tk.Label(row, text="# = page number (## = 01), <type> = Plans, Elevations ...  Empty ID: Archicad numbers it.", font=self.f["s"], bg=C["card"],
+                 fg=C["faint"]).pack(side="left")
+        for v in (self.name_rule, self.id_rule, self.first):
+            v.trace_add("write", lambda *_: self._ruled())
         self.top = tk.Label(bar, font=self.f["s"], bg=C["card"], fg=C["muted"], anchor="w", justify="left", wraplength=int(1060 * self.k))
         self.top.pack(fill="x", padx=10, pady=(0, 8))
         foot = tk.Frame(w, bg=C["bg"])
@@ -3525,15 +3744,97 @@ class Editor:
         self.th.bind("<MouseWheel>", lambda e: self.th.yview_scroll(-e.delta // 120, "units"))
         left = tk.Frame(body, bg=C["card"], highlightthickness=1, highlightbackground=C["line"])
         left.pack(side="left", fill="both", expand=True)
+        row = tk.Frame(left, bg=C["card"])                    # name and ID of the page shown
+        row.pack(fill="x", padx=10, pady=6)
+        self.page_no = tk.Label(row, font=self.f["bb"], bg=C["card"], fg=C["text"])
+        self.page_no.pack(side="left", padx=(0, 10))
+        self.page_boxes = [self._field(row, "Name", self.page_name, 34), self._field(row, "ID", self.page_id, 11)]
+        self.page_rule = app.button(row, "Same as the others", self._unname, small=True)
+        self.page_auto = tk.Label(row, font=self.f["s"], bg=C["card"], fg=C["faint"])
+        self.page_auto.pack(side="left")
+        self.page_name.trace_add("write", lambda *_: self._typed("name", self.page_name))
+        self.page_id.trace_add("write", lambda *_: self._typed("id", self.page_id))
+        for b in self.page_boxes:
+            b.bind("<FocusOut>", lambda _: self._fill())
         self.cv = tk.Canvas(left, bg="#E9E9E6", highlightthickness=0)
         self.cv.pack(fill="both", expand=True)
-        self.cv.bind("<Configure>", lambda _: self.paint())
+        self.cv.bind("<Configure>", lambda _: self._later())
         self.cv.bind("<Button-1>", self._press)
         self.cv.bind("<B1-Motion>", self._move)
         self.cv.bind("<ButtonRelease-1>", self._drop)
-        w.bind("<Delete>", lambda _: self.take_off())
-        w.bind("<Control-z>", lambda _: self.undo())
+        w.bind("<Delete>", lambda e: self._typing(e) or self.take_off())      # Delete in a text field deletes text, not a drawing
+        w.bind("<Control-z>", lambda e: self._typing(e) or self.undo())
         self.refresh()
+
+    # ---- names and IDs -----------------------------------------------------------------------------------------
+    def _field(self, row, text, var, width, spin=False):
+        C = self.C
+        tk.Label(row, text=text, font=self.f["s"], bg=C["card"], fg=C["muted"]).pack(side="left")
+        if spin:
+            e = ttk.Spinbox(row, from_=1, to=999, textvariable=var, width=width, font=self.f["b"])
+        else:
+            e = tk.Entry(row, textvariable=var, width=width, font=self.f["b"], relief="flat", bg=C["bg"], fg=C["text"], highlightthickness=1,
+                         highlightbackground=C["line"], highlightcolor=C["accent"], disabledbackground=C["card"])
+        e.pack(side="left", padx=(6, 12), ipady=2)
+        return e
+
+    @staticmethod
+    def _typing(e):
+        return isinstance(e.widget, (tk.Entry, ttk.Entry))    # a Spinbox and a Combobox are ttk Entries too
+
+    def _rules(self, arr):
+        """The rules in the fields, into an arrangement."""
+        first = self.first.get().strip()
+        arr["name_rule"], arr["id_rule"], arr["first"] = self.name_rule.get().strip() or self.name, self.id_rule.get().strip(), int(first) if first.isdigit() else 1
+        return arr
+
+    def _ruled(self):
+        self.arr = self._rules(dict(self.arr))
+        self._named()
+
+    def _typed(self, what, var):
+        """The name or ID of the page shown was typed: it holds for this page only, an empty one follows the rule again."""
+        if not self.filling and self.arr["pages"]:
+            text = var.get()
+            if text.strip() == pg.titles(self.arr, self.items, self.name, plain=True)[self.page][what == "id"]:
+                text = ""
+            self.arr = pg.set_title(self.arr, self.page, what, text)
+            self._named(False)
+
+    def _unname(self):
+        for what in ("name", "id"):
+            self.arr = pg.set_title(self.arr, self.page, what, "")
+        self._named()
+
+    def _named(self, fill=True):
+        if fill:
+            self._fill()
+        self._own_look()
+        self._state()
+        self._thumbs()
+
+    def _fill(self):
+        """The fields of the page shown."""
+        n = len(self.arr["pages"])
+        name, i = pg.titles(self.arr, self.items, self.name)[self.page] if n else ("", "")
+        self.filling = True
+        for b in self.page_boxes:
+            b.configure(state="normal")
+        self.page_name.set(name)
+        self.page_id.set(i)
+        for b in self.page_boxes:
+            b.configure(state="normal" if n else "disabled")
+        self.filling = False
+        self.page_no.configure(text=f"Page {self.page + 1} of {n}" if n else "No pages")
+        self._own_look()
+
+    def _own_look(self):
+        own = self.arr.get("own", [])
+        if self.page < len(own) and own[self.page]:
+            self.page_rule.pack(side="left", padx=(0, 10), before=self.page_auto)
+        else:
+            self.page_rule.pack_forget()
+        self.page_auto.configure(text="" if self.page_id.get().strip() or not self.arr["pages"] else "Archicad numbers this page")
 
     # ---- state -------------------------------------------------------------------------------------------------
     def _set(self, arr, page=None):
@@ -3546,7 +3847,7 @@ class Editor:
 
     def undo(self):
         if self.hist:
-            self.arr, self.notes = self.hist.pop(), []
+            self.arr, self.notes = self._rules(self.hist.pop()), []
             self.page = min(self.page, max(len(self.arr["pages"]) - 1, 0))
             self.refresh()
 
@@ -3554,7 +3855,7 @@ class Editor:
         n = self.per.get()
         arr, left = pg.auto(self.items, self.area, self.key, None if n == "Auto" else int(n), self.sep.get(), self.others)
         self.notes = [f"{a}: {b}" for a, b in left]
-        self._set(arr, 0)
+        self._set(self._rules(arr), 0)
 
     def add_page(self):
         self._set(pg.add_page(self.arr, self.page + 1 if self.arr["pages"] else 0), self.page + 1 if self.arr["pages"] else 0)
@@ -3603,12 +3904,24 @@ class Editor:
         self.arr["per_page"] = self.per.get() if self.per.get() == "Auto" else int(self.per.get())
         self.arr["separate"] = self.sep.get()
         self.arr.pop("stale", None)
+        self._rules(self.arr)
         self.w.destroy()
         self.on_create(pg.finished(self.arr), self.arr)
 
     # ---- painting ----------------------------------------------------------------------------------------------
     def refresh(self):
-        probs = pg.problems(self.arr, self.items, self.area)
+        self.probs = pg.problems(self.arr, self.items, self.area)
+        self._state()
+        self.top.configure(text=" ".join(self.notes[:4]) or "Drag a drawing to move it, or onto a page on the left to move it there. It snaps to edges, centres and equal "
+                           "distances; hold Shift to move freely. The blue name tags are only in this preview.", fg=self.C["muted"] if not self.arr.get("stale") else self.C["bad"])
+        self._fill()
+        self._tray()
+        self.paint()
+        self._thumbs()
+
+    def _state(self):
+        """The line at the bottom and the main button."""
+        probs = self.probs
         n, bad = len(self.arr["pages"]), pg.reasons(probs)
         C = self.C
         placed = sum(len(p) for p in self.arr["pages"])
@@ -3623,15 +3936,12 @@ class Editor:
         self.big = set(big)
         if words and not bad:
             self.msg.configure(text=words, fg=C["bad"])
-        ok = not bad and n > 0
-        self.go.configure(text=f"Create {n} layout{'s' * (n != 1)}", state="normal" if ok else "disabled", bg=C["accent"] if ok else C["line"],
+        twice = pg.same_id(pg.titles(self.arr, self.items, self.name))
+        if twice and not bad:
+            self.msg.configure(text=f"Two pages have the ID {twice}. Give each its own, or use # in the ID.", fg=C["bad"])
+        ok = not bad and n > 0 and not twice
+        self.go.configure(text=f"{self.verb} {n} layout{'s' * (n != 1)}", state="normal" if ok else "disabled", bg=C["accent"] if ok else C["line"],
                           highlightbackground=C["accent"] if ok else C["line"])
-        self.top.configure(text=" ".join(self.notes[:4]) or "Drag a drawing to move it, or onto a page on the left to move it there. It snaps to edges, centres and equal "
-                           "distances; hold Shift to move freely. The blue name tags are only in this preview.", fg=C["muted"] if not self.arr.get("stale") else C["bad"])
-        self.probs = probs
-        self._tray()
-        self.paint()
-        self._thumbs()
 
     def _tray(self):
         for c in self.tray.winfo_children():
@@ -3688,7 +3998,27 @@ class Editor:
         ox, oy, k, pw, ph = self._map()
         return (px - ox) / k, ph - (py - oy) / k
 
+    def _later(self):
+        """While the window is being resized: paint once it stands still."""
+        if self.job:
+            self.w.after_cancel(self.job)
+        self.job = self.w.after(70, self.paint)
+
+    def _picture(self, name, k):
+        """A drawing at k pixels per mm as one smooth picture, made once and kept until the size changes. None: no GDI+ here."""
+        v = self.items[name]
+        w, h = max(round(v["w"] * k), 1), max(round(v["h"] * k), 1)
+        if self.pics.get(name, (0, 0))[:2] != (w, h):
+            s = raster.sheet(w, h)
+            if s is None:
+                return None
+            if not (self.art and self.art(s, name, lambda x, y: (x * k, h - y * k), k, "")):
+                s.create_text(6, 6, anchor="nw", text=f"{name}\n1:{v['scale']}   {v['w']:.0f} x {v['h']:.0f} mm", font=(self.f["s"][0], -round(12 * self.k)), fill=self.C["muted"])
+            self.pics[name] = w, h, s.image(self.cv)
+        return self.pics[name][2]
+
     def paint(self):
+        self.job = None
         c, C = self.cv, self.C
         c.delete("all")
         m = self._map()
@@ -3713,9 +4043,13 @@ class Editor:
             v = self.items[p["name"]]
             red = p["name"] in bad
             tag = f"d{i}"
-            c.create_rectangle(X(p["x"]), Y(p["y"] + v["h"]), X(p["x"] + v["w"]), Y(p["y"]), fill="#FBE4E4" if red else "#FFFFFF", outline="", tags=tag)
-            got = False
-            if self.art:
+            pic = self._picture(p["name"], k)
+            if pic:
+                c.create_image(X(p["x"]), Y(p["y"] + v["h"]), image=pic, anchor="nw", tags=tag)
+            else:
+                c.create_rectangle(X(p["x"]), Y(p["y"] + v["h"]), X(p["x"] + v["w"]), Y(p["y"]), fill="#FFFFFF", outline="", tags=tag)
+            got = bool(pic)
+            if self.art and not got:
                 got = self.art(c, p["name"], lambda x, y, p=p: (X(p["x"] + x), Y(p["y"] + y)), k, tag)
             if not got:
                 c.create_text(X(p["x"]) + 6, Y(p["y"] + v["h"]) + 6, anchor="nw", text=f"{p['name']}\n1:{v['scale']}   {v['w']:.0f} x {v['h']:.0f} mm", font=self.f["s"],
@@ -3725,7 +4059,7 @@ class Editor:
                                width=3 if red or sel else 1, tags=tag)
             self.boxes.append((p["name"], tag))
             self._tag(X(p["x"]), Y(p["y"]), f"{p['name']}  1:{v['scale']}", C["bad"] if red else C["accent"], tag)
-        c.create_text(10, 8, anchor="nw", text=f"Page {self.page + 1} of {len(self.arr['pages'])}   {self.master['name']}   free area {a[2] - a[0]:.0f} x {a[3] - a[1]:.0f} mm",
+        c.create_text(10, 8, anchor="nw", text=f"{self.master['name']}   free area {a[2] - a[0]:.0f} x {a[3] - a[1]:.0f} mm",
                       font=self.f["bb"], fill=C["text"])
 
     def _tag(self, x, y, text, fill, tag):
@@ -3784,6 +4118,7 @@ class Editor:
         w = int(150 * self.k)
         self.th_rows, y = [], 8
         pw, ph = self.master["size"]
+        names = pg.titles(self.arr, self.items, self.name)
         for i, page in enumerate(self.arr["pages"]):
             h = self._thumb_h(w)
             s = w / pw
@@ -3798,7 +4133,7 @@ class Editor:
                                    fill="#F2C9C9" if p["name"] in bad else "#C9D8EE", outline=C["bad"] if p["name"] in bad else C["accent"])
                 c.create_text(10 + (p["x"] + v["w"] / 2) * s, y + (ph - p["y"] - v["h"] / 2) * s, text=p["name"], font=self.f["s"], fill=C["text"],
                               width=max(v["w"] * s - 2, 30), justify="center")
-            c.create_text(10, y + h + 3, anchor="nw", text=f"Page {i + 1}  ({len(page)})" + ("  empty" if not page else ""), font=self.f["s"], fill=C["text"])
+            c.create_text(10, y + h + 3, anchor="nw", text=self._short(f"{names[i][1] or i + 1}  {names[i][0]}", w), font=self.f["s"], fill=C["text"])
             self.th_rows.append((y, y + h + 20))
             y += h + 26
         self.th_new = (y, y + int(38 * self.k))               # click it, or drop a drawing on it
@@ -3806,6 +4141,11 @@ class Editor:
         c.create_text(10 + w / 2, sum(self.th_new) / 2, text="+ New page", font=self.f["b"], fill=C["muted"])
         y = self.th_new[1] + 8
         c.configure(scrollregion=(0, 0, 1, y))
+
+    def _short(self, text, w):
+        """Cut to the width of a thumbnail."""
+        n = int(w / (6 * self.k))
+        return text if len(text) <= n else text[:n - 3] + "..."
 
     def _thumb_at(self, py):
         py = self.th.canvasy(py)
@@ -3844,8 +4184,15 @@ class Editor:
             self._thumbs()
 
     def _move(self, e):
-        d = self.drag
-        if not d:
+        """The mouse sends more steps than the screen shows: only the newest is worked out."""
+        if self.drag:
+            if self.last is None:
+                self.w.after(12, self._step)
+            self.last = e
+
+    def _step(self):
+        d, e, self.last = self.drag, self.last, None
+        if not d or not e:
             return
         x, y = self._mm(e.x, e.y)
         nx, ny, guides = x - d["dx"], y - d["dy"], []
@@ -3860,6 +4207,7 @@ class Editor:
         self._target(e, d["name"])
 
     def _drop(self, e):
+        self._step()
         d, self.drag = self.drag, None
         self.cv.delete("guide")
         self.th.delete("target")
@@ -3911,7 +4259,7 @@ SCALES = ("1:2", "1:5", "1:10", "1:20", "1:25", "1:50", "1:100", "1:200")
 TEXTS = read.SAMPLES.parent / "labels"
 MASTERS = read.SAMPLES.parents[1] / "config" / "masters_sample.json"       # four masters as read once, for the preview without Archicad
 VIEWMAP, BOTH = "View Map only", "View Map and layouts"
-REASONS = ("", "Read a selection to draw it in Archicad", "Draw the views first to create layouts")
+REASONS = ("", "Read a selection to draw it in Archicad", "Not drawn in Archicad yet")
 SETTINGS = read.SAMPLES.parent / "settings.json"                        # last choices; used again when the project has them
 WANT = {"dimension": ("Dimension",), "radial": ("Rad. Dimension",), "angle": ("Angle Dimension",), "level": ("Elevation Dimension", "Dimension"), "label": ("Label - Text", "Label"),
         "units": ("Plain Millimeter",), "dim_layer": ("FDOC - Dimensions",), "label_layer": ("FDOC - Labels",),
@@ -4085,7 +4433,7 @@ class App:
         self.more = self.button(bar, "Show notes", self._list, small=True)
         self.draw_btn = self.button(bar, "Draw in Archicad", self.draw_all, main=True)
         self.draw_btn.pack(side="right")
-        self.layout_btn = self.button(bar, "Create layouts", self.create_layouts)
+        self.layout_btn = self.button(bar, "Layout preview", self.create_layouts)
         self.layout_btn.pack(side="right", padx=(0, 8))
         tk.Entry(bar, textvariable=self.v["doc_name"], width=18, font=self.f["b"], relief="flat", bg=C["card"], fg=C["text"],
                  highlightthickness=1, highlightbackground=C["line"], highlightcolor=C["accent"]).pack(side="right", padx=(0, 8), ipady=4)
@@ -4192,8 +4540,8 @@ class App:
         self.button(row, "Reset area", self._lay_reset, small=True).pack(side="right")
         self.lay_info = tk.Label(row, font=self.f["s"], bg=C["card"], fg=C["muted"], justify="left", anchor="w", wraplength=int(210 * self.k))
         self.lay_info.pack(side="left", fill="x", expand=True)
-        tk.Label(ly, text="Grey: what the master already holds. Blue: where views go; drag its edges. Create layouts arranges the "
-                          "views already in the View Map, without drawing again.", font=self.f["s"], bg=C["card"], fg=C["muted"],
+        tk.Label(ly, text="Grey: what the master already holds. Blue: where views go; drag its edges. Layout preview arranges the "
+                          "pages, before or after drawing.", font=self.f["s"], bg=C["card"], fg=C["muted"],
                  justify="left", wraplength=int(296 * self.k)).pack(anchor="w", pady=(8, 0))
         lt = self.card(self.pages["Label texts"], "Label texts", expand=True)
         tk.Label(lt, text="Materials come from the model. Type what a part is for and it is written inside that part, or beside it "
@@ -4431,7 +4779,7 @@ class App:
         ok = bool(self.model and getattr(self, "live", None))
         lay = ok and draw.drawn_for(self.model, self.live_name, self._title())
         self._btn(self.draw_btn, ok, True)
-        self._btn(self.layout_btn, lay)
+        self._btn(self.layout_btn, ok)
         if hasattr(self, "ifc_undo"):
             self._ifc_undo_button()
         if not getattr(self, "drawing", False) and self.draw_note.cget("text") in REASONS:
@@ -4473,19 +4821,23 @@ class App:
         return m, list(self.area), self._others(m)
 
     def create_layouts(self):
-        """Opens the window where the pages are arranged; nothing is made in Archicad until its Create button."""
+        """Opens the window where the pages are arranged; nothing is made in Archicad until its Create button. Before the
+        first draw it shows the views as they will be drawn, and Create draws them first."""
         if not (self.model and self.live) or getattr(self, "drawing", False):
             return
         args = self._layout_args()
         if not args:
             return
         try:
-            views, saved = draw.layout_state(self.model, self.live_name, self._title())
+            title = self._title()
+            ready = draw.drawn_for(self.model, self.live_name, title)
+            rule = draw.layout_label(title, self.live_name) + " #"
+            views, saved = draw.layout_state(self.model, self.live_name, title) if ready else (self._planned(), None)
         except (TapirError, ValueError) as e:
             self.status.configure(text=str(e)[:140], fg=C["bad"])
             return
         if not views:
-            self.status.configure(text="Nothing has been drawn for this object yet", fg=C["bad"])
+            self.status.configure(text="Switch on a view first", fg=C["bad"])
             return
         m, area, others = args
         items = {v["name"]: v for v in views}
@@ -4496,52 +4848,87 @@ class App:
             n = self.v["per_page"].get()
             arr, left = pg.auto(items, area, key, None if n == "Auto" else int(n), self.v["separate"].get() == "1", others)
             notes = [f"{a}: {b}" for a, b in left]
+        if ready:
+            new = [v.name for v in self.views if v.on and not v.parent and v.name in self.drawn and v.name not in items]
+            notes += [f"Not drawn yet: {', '.join(new)}. Draw in Archicad adds them."] if new else []
         port, name, title, model = self.live, self.live_name, self._title(), self.model
         names = {k: self.v[k].get() for k in ("dim_layer", "label_layer")}
 
-        def go(pages, final):
+        def go(pages, final, before=()):
             self.v["per_page"].set(str(final["per_page"]))
             self.v["separate"].set("1" if final["separate"] else "0")
+            titles = pg.titles(final, items, rule)
             tell = self._job()
             self.draw_note.configure(text=f"Making layouts on {m['name']} in {name}...", fg=C["muted"])
 
             def done(r):
                 self.drawing = False
-                self.draw_problems = r["failed"]
+                self.draw_problems = r["failed"] = [*before, *r["failed"]]
                 self.draw_note.configure(text=self._layout_text(r) + (f", {len(r['failed'])} problems (Show notes)" if r["failed"] else ""),
                                          fg=C["bad"] if r["failed"] else C["ok"])
                 self.progress.configure(value=100, style="FDOC.Done.Horizontal.TProgressbar")
 
             def work():
                 try:
-                    return draw.layouts_only(Tapir(port=port, timeout=180), model, name, title, m, area, others, tell, names, pages, final)
+                    return draw.layouts_only(Tapir(port=port, timeout=180), model, name, title, m, area, others, tell, names, pages, final, titles)
                 finally:
                     self.drawing = False
             self._bg(work, done)
-        self.editor = Editor(self, items, m, area, arr, notes, others, go, self._art)
+        first = lambda pages, final: self.draw_all(then=lambda bad: go(pages, final, bad))      # noqa: E731
+        self.editor = Editor(self, items, m, area, arr, notes, others, go if ready else first, self._art, rule, "Create" if ready else "Draw and create")
+
+    def _planned(self):
+        """The views that Draw in Archicad would make now, isometrics included, with their sizes on paper."""
+        out = draw.planned(self.model, [(v, *self.drawn[v.name]) for v in self.views if v.on and v.name in self.drawn and not v.parent])
+        for n in [n for n, _ in CORNERS if self.iso_on[n].get()] if out else []:
+            _, lay, scale, _ = self._iso_view(n)
+            w = lay["window"]
+            out.append({"name": n, "kind": "iso", "scale": scale, "w": (w[2] - w[0]) * 1000 / scale, "h": (w[3] - w[1]) * 1000 / scale, "floor": None, "window": w})
+        return out
 
     def _art(self, cv, name, pt, z, tag):
         """The real linework of a view in memory, for the layout window. False when the view is not in memory."""
+        if name in dict(CORNERS):
+            view = self._iso_view(name)
+            w, s = view[1]["window"], view[2] / 1000
+            self._iso_art(cv, view, lambda p: pt((p[0] - w[0]) / s, (p[1] - w[1]) / s), z, tag)
+            return True
         got = self.drawn.get(name)
         if not got:
             return False
         g, d = got
         x0, y0 = d.extent[:2]
-        P = lambda x, y: pt(x - x0, y - y0)                                                    # noqa: E731
+        P, turn = (lambda x, y: pt(x - x0, y - y0)), 0.0                                       # noqa: E731
+        if g.view.kind == "plan":                             # Archicad's plan keeps the piece turned as it stands in the project
+            fr, k = draw.Frame(self.model, g.view, g), d.scale / 1000
+            w, turn = draw._window(fr, g, d), math.degrees(self.model.angle)
+
+            def P(x, y):
+                a, b = fr.to(g.u0 + x * d.scale, g.v0 + y * d.scale)
+                return pt((a - w[0]) / k, (b - w[1]) / k)
         self._body(g, lambda u, v: P((u - g.u0) / d.scale, (v - g.v0) / d.scale), max(1, round(.3 * z)), cv, tag)
         for q in d.lines:
             cv.create_line(*P(*q.a), *P(*q.b), fill=C["text"], tags=tag)
+        for x, y in d.ticks:
+            cv.create_line(*P(x - .75, y - .75), *P(x + .75, y + .75), fill=C["text"], tags=tag)
+        for (x, y), (dx, dy) in d.arrows:
+            cv.create_polygon(*P(x, y), *P(x + 1.8 * dx - .4 * dy, y + 1.8 * dy + .4 * dx), *P(x + 1.8 * dx + .4 * dy, y + 1.8 * dy - .4 * dx), fill=C["text"], tags=tag)
+        for x, y in d.dots:
+            cv.create_oval(*P(x - .5, y + .5), *P(x + .5, y - .5), fill=C["text"], outline="", tags=tag)
+        for x, y in d.levels:
+            cv.create_polygon(*P(x, y), *P(x - 1.3, y + 2.2), *P(x + 1.3, y + 2.2), fill=C["text"], tags=tag)
         th, size = self.text_mm(), -round(self.text_mm() / .716 * z)
         if size <= -4:
             for t in d.texts:
                 left = t.kind == "label" and t.x > d.size[0]      # as _paint_view: labels beside the object start at their leader
                 cv.create_text(*P(t.x - t.w / 2 if left else t.x, t.y), text=t.text, fill=C["text"], font=(self.paper_font, size), justify="left" if left else "center",
-                               anchor="w" if left else "center", angle=90 if t.upright else 0, tags=tag)
+                               anchor="w" if left else "center", angle=90 - (90 - (90 if t.upright else 0) - turn) % 180, tags=tag)
         return True
 
-    def draw_all(self):
+    def draw_all(self, then=None):
         """Every view that is on goes into Archicad: its Section, Elevation or story plan, a saved view, the dimensions,
-        then, if asked, the views on layouts. A second run replaces what the first one made, and nothing else."""
+        then, if asked, the views on layouts. A second run replaces what the first one made, and nothing else.
+        `then`: makes the pages arranged before the draw, with the problems so far; without it the layout window opens."""
         if not (self.model and self.live) or getattr(self, "drawing", False):
             return
         port, name = self.live, self.live_name
@@ -4549,10 +4936,10 @@ class App:
         names = {k: self.v[k].get() for k in ("layer_combination", "graphic_override", "mvo", "pen_set", "units", "dim_layer", "label_layer")}
         look = draw.look(self.text_mm(), int(self.v["pen"].get() or 1))
         isos = tuple(c for c in CORNERS if self.iso_on[c[0]].get())
-        both = self.v["dest"].get() == BOTH                                    # read here: tkinter values only on the main thread
+        both = bool(then) or self.v["dest"].get() == BOTH                      # read here: tkinter values only on the main thread
         if both and not self._layout_args():
             return
-        words = self._fit_check() if both else ""
+        words = self._fit_check() if both and not then else ""
         if words and not messagebox.askyesno("Drawings do not fit the page", words + "\n\nDraw anyway? The views are made; what does not fit stays off "
                                              "the sheets.", icon="warning", default="no", parent=self.root):
             return
@@ -4582,7 +4969,9 @@ class App:
             self.draw_problems = bad
             self.progress.configure(value=100, style="FDOC.Done.Horizontal.TProgressbar")   # green: done
             self._draw_ready()
-            if both and r["views"]:
+            if then and r["views"]:
+                self.root.after(200, lambda: then(bad))
+            elif both and r["views"]:
                 self.root.after(200, self.create_layouts)             # the window where the pages are arranged
 
         def work():
@@ -5161,16 +5550,17 @@ class App:
         self._tab_row()
         self.paint()
 
-    def _paint_iso(self):
+    def _iso_view(self, name):
         """An isometric 3D Document as Draw makes it: Archicad's own isometric matrix, the faces back to front, and the
-        overall sizes and the Front view's labels from the same layout Draw places (fdoc/iso.py)."""
+        overall sizes and the Front view's labels from the same layout Draw places (fdoc/iso.py).
+        Returns (faces, layout, scale, text height)."""
         m = self.model
-        pr = iso.Projection(m, iso.matrix(math.degrees(m.angle) + dict(CORNERS)[self.tab]))
+        pr = iso.Projection(m, iso.matrix(math.degrees(m.angle) + dict(CORNERS)[name]))
         front = self.drawn.get("Front") or next((self.drawn[v.name] for v in self.views if v.kind == "elevation" and v.name in self.drawn), None)
         labels = [(lab["part"], lab["text"]) for lab in front[1].labels] if front else []
         scale, th = (front[1].scale if front else 10), self.text_mm()
-        key = (self.tab, id(m), tuple(labels), scale, th)
-        if getattr(self, "_iso_key", None) != key:            # the ray tests take a moment: only when something changed
+        key, kept = (id(m), tuple(labels), scale, th), self.__dict__.setdefault("_isos_kept", {})
+        if kept.get(name, (None,))[0] != key:                 # the ray tests take a moment: only when something changed
             faces = []
             for k, part in enumerate(m.parts):
                 for face in part["faces"]:
@@ -5180,8 +5570,12 @@ class App:
                     depth = sum(iso._dot(q, pr.eye) for q in face[0]) / len(face[0])
                     faces.append((depth, k, bridge([[pr(q) for q in lp] for lp in face]), n))
             faces.sort(key=lambda f: f[0])
-            self._iso_key, self._iso = key, (faces, iso.layout(m, pr, labels, scale, th))
-        faces, lay = self._iso
+            kept[name] = key, (faces, iso.layout(m, pr, labels, scale, th), scale, th)
+        return kept[name][1]
+
+    def _paint_iso(self):
+        view = self._iso_view(self.tab)
+        faces, lay, scale, _ = view
         x0, y0, x1, y1 = lay["window"]
         for _, _, poly, _ in faces:
             for x, y in poly:
@@ -5192,45 +5586,48 @@ class App:
             return
         ox, oy = (W - z * (x1 - x0)) / 2 - z * x0 + self.pan[0], (H + z * (y1 - y0)) / 2 + z * y0 + self.pan[1]
 
-        def pt(p):
-            return ox + p[0] * z, oy - p[1] * z
+        self._iso_art(self.cv, view, lambda p: (ox + p[0] * z, oy - p[1] * z), z * scale / 1000)
+        note = f"  Hidden from this corner, no label: {', '.join(t.replace(chr(10), ' ') for t in lay['hidden'])}." if lay["hidden"] else ""
+        self.hint.configure(text=f"{self.tab}, 1:{scale} on paper, an isometric 3D Document made with Dialog Surfer.{note}"
+                            "  Scroll to zoom, drag to move, double-click to fit.")
+
+    def _iso_art(self, cv, view, pt, paper_mm, tag=()):
+        """pt maps the 3D Document's window (metres) to pixels, paper_mm = pixels per mm on paper."""
+        (faces, lay, scale, th), m = view, self.model
 
         def shade(c, f):
             return "#" + "".join(f"{round(int(c[i:i + 2], 16) * f):02X}" for i in (1, 3, 5))
         for _, k, poly, n in faces:
             light = .78 + .22 * max(0.0, .3 * n[0] - .5 * n[1] + .8 * n[2])      # the top lightest, as Archicad shades
-            self.cv.create_polygon([c for p in poly for c in pt(p)], fill=shade(tone(m.parts[k]["material"]), light),
-                                   outline="#4A4A45", width=1)
-        ink, paper_mm = C["text"], z * scale / 1000          # pixels per mm on paper
+            cv.create_polygon([c for p in poly for c in pt(p)], fill=shade(tone(m.parts[k]["material"]), light),
+                                   outline="#4A4A45", width=1, tags=tag)
+        ink = C["text"]
         size = -max(1, round(th / .716 * paper_mm))
         for p, q, r, d, mm in lay["dims"]:
             L = (q[0] - p[0]) * d[0] + (q[1] - p[1]) * d[1]
             a, b = r, (r[0] + d[0] * L, r[1] + d[1] * L)
             for w, e in ((p, a), (q, b)):                    # witness lines
-                self.cv.create_line(*pt(w), *pt(e), fill=ink, width=1)
-            self.cv.create_line(*pt(a), *pt(b), fill=ink, width=1)
+                cv.create_line(*pt(w), *pt(e), fill=ink, width=1, tags=tag)
+            cv.create_line(*pt(a), *pt(b), fill=ink, width=1, tags=tag)
             t = .75 * scale / 1000
             for e in (a, b):                                  # 45 degree ticks
-                self.cv.create_line(*pt((e[0] - t * (d[0] - d[1]), e[1] - t * (d[1] + d[0]))),
-                                    *pt((e[0] + t * (d[0] - d[1]), e[1] + t * (d[1] + d[0]))), fill=ink, width=2)
+                cv.create_line(*pt((e[0] - t * (d[0] - d[1]), e[1] - t * (d[1] + d[0]))),
+                                    *pt((e[0] + t * (d[0] - d[1]), e[1] + t * (d[1] + d[0]))), fill=ink, width=2, tags=tag)
             ang = math.degrees(math.atan2(d[1], d[0]))
             if ang > 90 or ang <= -90:
                 ang -= 180 if ang > 90 else -180
             nx, ny = -math.sin(math.radians(ang)), math.cos(math.radians(ang))
             g = 1.6 * scale / 1000
-            self.cv.create_text(*pt(((a[0] + b[0]) / 2 + nx * g, (a[1] + b[1]) / 2 + ny * g)), text=str(round(mm)),
-                                fill=ink, font=(self.paper_font, size), angle=ang)
+            cv.create_text(*pt(((a[0] + b[0]) / 2 + nx * g, (a[1] + b[1]) / 2 + ny * g)), text=str(round(mm)),
+                                fill=ink, font=(self.paper_font, size), angle=ang, tags=tag)
         for _, text, dot, mid, end in lay["labels"]:
             r = .5 * scale / 1000
-            self.cv.create_oval(*pt((dot[0] - r, dot[1] + r)), *pt((dot[0] + r, dot[1] - r)), fill=ink, outline="")
-            self.cv.create_line(*pt(dot), *pt(mid), *pt(end), fill=ink, width=1)
+            cv.create_oval(*pt((dot[0] - r, dot[1] + r)), *pt((dot[0] + r, dot[1] - r)), fill=ink, outline="", tags=tag)
+            cv.create_line(*pt(dot), *pt(mid), *pt(end), fill=ink, width=1, tags=tag)
             rows = text.split("\n")
             for i, row in enumerate(rows):
                 y = end[1] + ((len(rows) - 1) / 2 - i) * 1.6 * th * scale / 1000
-                self.cv.create_text(*pt((end[0] + scale / 1000, y)), text=row, fill=ink, font=(self.paper_font, size), anchor="w")
-        note = f"  Hidden from this corner, no label: {', '.join(t.replace(chr(10), ' ') for t in lay['hidden'])}." if lay["hidden"] else ""
-        self.hint.configure(text=f"{self.tab}, 1:{scale} on paper, an isometric 3D Document made with Dialog Surfer.{note}"
-                            "  Scroll to zoom, drag to move, double-click to fit.")
+                cv.create_text(*pt((end[0] + scale / 1000, y)), text=row, fill=ink, font=(self.paper_font, size), anchor="w", tags=tag)
 
     def _paint_top(self):
         v = View("Top", "plan")
