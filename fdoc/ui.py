@@ -8,15 +8,17 @@ import queue
 import threading
 import tkinter as tk
 from tkinter import font as tkfont
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
-from . import arrange, draw, read
+from . import arrange, draw, ifcset, read, sheets
+from . import pages as pg
+from .editor import Editor
 try:                                                          # the isometric tool needs the Dialog Surfer add-on in Archicad:
     from . import iso                                         # the build without it leaves fdoc/iso.py out
 except ImportError:
     iso = None
 from .frame import SIDES, Model, Shown, View, bridge
-from .tapir import Tapir
+from .tapir import Tapir, TapirError
 
 CORNERS = iso.CORNERS if iso else ()                     # isometric 3D Documents: (name, azimuth from the front)
 
@@ -28,6 +30,9 @@ CUT = {"#D9E8EC": "#A9CBD4", "#E9E9E9": "#CFCFCF", "#A8A8A8": "#848484", "#F2EEE
        "#E9E3DA": "#C9BCA8", "#EEEEEC": "#CFCFCA"}
 SCALES = ("1:2", "1:5", "1:10", "1:20", "1:25", "1:50", "1:100", "1:200")
 TEXTS = read.SAMPLES.parent / "labels"
+MASTERS = read.SAMPLES.parents[1] / "config" / "masters_sample.json"       # four masters as read once, for the preview without Archicad
+VIEWMAP, BOTH = "View Map only", "View Map and layouts"
+REASONS = ("", "Read a selection to draw it in Archicad", "Draw the views first to create layouts")
 SETTINGS = read.SAMPLES.parent / "settings.json"                        # last choices; used again when the project has them
 WANT = {"dimension": ("Dimension",), "radial": ("Rad. Dimension",), "angle": ("Angle Dimension",), "level": ("Elevation Dimension", "Dimension"), "label": ("Label - Text", "Label"),
         "units": ("Plain Millimeter",), "dim_layer": ("FDOC - Dimensions",), "label_layer": ("FDOC - Labels",),
@@ -51,13 +56,14 @@ def _doc_name(parts) -> str:
 
 class App:
     def __init__(self, root: tk.Tk, port: int | None = None):
-        self.root, self.port = root, port
+        self.root, self.port, self.C = root, port, C
         self.model, self.parts, self.styles, self.views, self.rows = None, [], {}, [], []
         self.around, self.live, self.back = None, None, {}    # what stands nearby: None = not read yet
         self.shown, self.drawn, self.tab, self.source, self.combos = {}, {}, "Top", "", []
         self.projects, self.inbox, self.drag, self.job = [], queue.Queue(), None, None
         self.zoom, self.pan, self.grab = 1.0, (0.0, 0.0), None
         self.loading = False
+        self.masters, self.area, self.areas, self.ifc_targets = [], None, {}, [read.FURNITURE]
         self.picked = self.sketch = None                      # the selected line, and the line being drawn
         root.title("FDOC - Furniture Auto Documentation")
         root.configure(bg=C["bg"])
@@ -127,7 +133,10 @@ class App:
         return self.widths[text] * self.text_mm()
 
     def _vars(self):
-        self.v = {k: tk.StringVar() for k in (*WANT, "scale", "text", "pen", "around", "round", "per_story", "sheets", "isos", "doc_name")}
+        self.v = {k: tk.StringVar() for k in (*WANT, "scale", "text", "pen", "around", "round", "per_story", "dest", "master", "isos", "doc_name", "per_page", "separate")}
+        self.v["per_page"].set("Auto")
+        self.v["separate"].set("1")
+        self.v["dest"].set(VIEWMAP)
         self.v["round"].set("1")
         self.v["per_story"].set("1")
         self.iso_on = {n: tk.BooleanVar(value=True) for n, _ in CORNERS}   # each isometric corner on or off
@@ -136,9 +145,13 @@ class App:
         self.v["text"].set("2.8")                             # Arial Narrow 2.8 mm on paper, as the P25003 detail sheets
         self.v["pen"].set("1")
         try:
+            cfg = json.loads(SETTINGS.read_text("utf-8"))
+            self.areas = cfg.get("areas", {})
+            if "dest" not in cfg and cfg.get("sheets") == "1":      # the old checkbox "Also put the views on A4 sheets"
+                self.v["dest"].set(BOTH)
             old = {"text": ("2.0",), "graphic_override": ("FDOC - Furniture Detail", "No Overrides"),
                    "layer_combination": ("FDOC - Furniture", "FDOC - Object Documentation", "FDOC - Standard Test")}  # earlier defaults, not choices
-            for k, x in json.loads(SETTINGS.read_text("utf-8")).items():
+            for k, x in cfg.items():
                 if k in ("layer_combination", "graphic_override"):
                     continue                                  # always FDOC's own, one each per project
                 if k in self.v and x not in old.get(k, ()):
@@ -150,11 +163,13 @@ class App:
                 self.v[k].trace_add("write", lambda *_: self._remember())
         for k in ("scale", "text", "round"):
             self.v[k].trace_add("write", lambda *_: self._later(self.refresh, 60))
+        self.v["master"].trace_add("write", lambda *_: self._master_changed())
+        self.v["doc_name"].trace_add("write", lambda *_: self._draw_ready())
 
     def _remember(self):
         if not self.loading:
             SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS.write_text(json.dumps({k: x.get() for k, x in self.v.items() if k != "scale"}, indent=1), "utf-8")
+            SETTINGS.write_text(json.dumps({**{k: x.get() for k, x in self.v.items() if k != "scale"}, "areas": self.areas}, indent=1), "utf-8")
 
     def text_mm(self):
         try:
@@ -191,12 +206,14 @@ class App:
         self.more = self.button(bar, "Show notes", self._list, small=True)
         self.draw_btn = self.button(bar, "Draw in Archicad", self.draw_all, main=True)
         self.draw_btn.pack(side="right")
-        tk.Entry(bar, textvariable=self.v["doc_name"], width=26, font=self.f["b"], relief="flat", bg=C["card"], fg=C["text"],
+        self.layout_btn = self.button(bar, "Create layouts", self.create_layouts)
+        self.layout_btn.pack(side="right", padx=(0, 8))
+        tk.Entry(bar, textvariable=self.v["doc_name"], width=18, font=self.f["b"], relief="flat", bg=C["card"], fg=C["text"],
                  highlightthickness=1, highlightbackground=C["line"], highlightcolor=C["accent"]).pack(side="right", padx=(0, 8), ipady=4)
         tk.Label(bar, text="View Map folder", font=self.f["s"], bg=C["bg"], fg=C["muted"]).pack(side="right", padx=(10, 6))
         self.draw_note = tk.Label(bar, text="", font=self.f["s"], bg=C["bg"], fg=C["muted"])
         self.draw_note.pack(side="right", padx=10)
-        self.progress = ttk.Progressbar(bar, length=150, mode="determinate", maximum=100, style="FDOC.Horizontal.TProgressbar")
+        self.progress = ttk.Progressbar(bar, length=80, mode="determinate", maximum=100, style="FDOC.Horizontal.TProgressbar")
         self.progress.pack(side="right", padx=(10, 0))
         self._draw_ready()
 
@@ -227,7 +244,7 @@ class App:
         seg = tk.Frame(side, bg=C["bg"])
         seg.pack(fill="x", pady=(0, 8))
         self.pages, self.seg = {}, {}
-        for n in ("Views and style", "Label texts", "View settings"):
+        for n in ("Views and style", "Layouts", "Label texts", "View settings"):
             b = tk.Button(seg, text=n, relief="flat", bd=0, font=self.f["b"], padx=8, pady=6, cursor="hand2",
                           command=lambda n=n: self.page(n))
             b.pack(side="left", expand=True, fill="x")
@@ -254,6 +271,19 @@ class App:
                 ttk.Spinbox(c, from_=kind[0], to=kind[1], increment=kind[2], textvariable=self.v[key], width=w, font=self.f["b"]).pack()
             else:
                 ttk.Combobox(c, values=kind, textvariable=self.v[key], width=w, state="readonly", font=self.f["b"]).pack()
+        ic = self.card(p, "")
+        row = tk.Frame(ic, bg=C["card"])
+        row.pack(fill="x")
+        tk.Label(row, text="IFC type", font=self.f["h"], bg=C["card"], fg=C["text"]).pack(side="left")
+        self.ifc_var = tk.StringVar()
+        self.ifc_box = ttk.Combobox(row, textvariable=self.ifc_var, state="readonly", font=self.f["b"], width=24)
+        self.ifc_box.pack(side="right")
+        self.ifc_box.bind("<<ComboboxSelected>>", lambda _: self._ifc_changed())
+        self.ifc_line = tk.Label(ic, font=self.f["s"], bg=C["card"], fg=C["muted"], justify="left", anchor="w", wraplength=int(296 * self.k))
+        self.ifc_line.pack(fill="x", pady=(4, 0))
+        self.ifc_warn = tk.Label(ic, font=self.f["s"], bg=C["card"], fg=C["muted"], justify="left", anchor="w", wraplength=int(296 * self.k))
+        self.ifc_warn.pack(fill="x")
+        self.ifc_undo = self.button(ic, "Undo the IFC change", self.undo_ifc, small=True)
         vw = self.card(p, "Views", expand=True)
         add = tk.Frame(vw, bg=C["card"])
         add.pack(side="bottom", fill="x", pady=(8, 0))
@@ -264,8 +294,28 @@ class App:
         self.check(vw, "Show surroundings behind the furniture", self.v["around"], self._around_changed).pack(
             side="bottom", anchor="w", pady=(8, 0))
         self.check(vw, "A plan for each story", self.v["per_story"], self._plans_changed).pack(side="bottom", anchor="w", pady=(8, 0))
-        self.check(vw, "Also put the views on A4 sheets", self.v["sheets"], None).pack(side="bottom", anchor="w", pady=(8, 0))
         self.view_list = self.scroller(vw)
+        ly = self.card(self.pages["Layouts"], "Layouts")
+        tk.Label(ly, text="Send drawings to", font=self.f["s"], bg=C["card"], fg=C["muted"]).pack(anchor="w", pady=(0, 1))
+        ttk.Combobox(ly, textvariable=self.v["dest"], values=(VIEWMAP, BOTH), state="readonly", font=self.f["b"]).pack(fill="x")
+        tk.Label(ly, text="Master layout", font=self.f["s"], bg=C["card"], fg=C["muted"]).pack(anchor="w", pady=(8, 1))
+        self.master_box = ttk.Combobox(ly, textvariable=self.v["master"], state="readonly", font=self.f["b"])
+        self.master_box.pack(fill="x")
+        self.fit_warn = tk.Label(ly, font=self.f["b"], bg=C["card"], fg=C["bad"], justify="left", anchor="w", wraplength=int(300 * self.k))
+        self.fit_warn.pack(fill="x", pady=(8, 0))
+        self.lay_cv = tk.Canvas(ly, bg=C["card"], height=int(190 * self.k), highlightthickness=1, highlightbackground=C["line"])
+        self.lay_cv.pack(fill="x", pady=(10, 0))
+        for ev, fn in (("<Configure>", lambda _: self._lay_paint()), ("<Button-1>", self._lay_press), ("<B1-Motion>", self._lay_move),
+                       ("<ButtonRelease-1>", self._lay_drop), ("<Motion>", self._lay_hover)):
+            self.lay_cv.bind(ev, fn)
+        row = tk.Frame(ly, bg=C["card"])
+        row.pack(fill="x", pady=(8, 0))
+        self.button(row, "Reset area", self._lay_reset, small=True).pack(side="right")
+        self.lay_info = tk.Label(row, font=self.f["s"], bg=C["card"], fg=C["muted"], justify="left", anchor="w", wraplength=int(210 * self.k))
+        self.lay_info.pack(side="left", fill="x", expand=True)
+        tk.Label(ly, text="Grey: what the master already holds. Blue: where views go; drag its edges. Create layouts arranges the "
+                          "views already in the View Map, without drawing again.", font=self.f["s"], bg=C["card"], fg=C["muted"],
+                 justify="left", wraplength=int(296 * self.k)).pack(anchor="w", pady=(8, 0))
         lt = self.card(self.pages["Label texts"], "Label texts", expand=True)
         tk.Label(lt, text="Materials come from the model. Type what a part is for and it is written inside that part, or beside it "
                           "when there is no room.", font=self.f["s"], bg=C["card"], fg=C["muted"], justify="left",
@@ -285,7 +335,8 @@ class App:
         o.pack(fill="both" if expand else "x", expand=expand, side=side, pady=(0, 10) if side == "top" else 0)
         i = tk.Frame(o, bg=C["card"])
         i.pack(fill="both", expand=True, padx=14, pady=12)
-        tk.Label(i, text=title, font=self.f["h"], bg=C["card"], fg=C["text"]).pack(anchor="w", pady=(0, 6))
+        if title:
+            tk.Label(i, text=title, font=self.f["h"], bg=C["card"], fg=C["text"]).pack(anchor="w", pady=(0, 6))
         return i
 
     def combo(self, master, text, key, source=None):
@@ -374,12 +425,23 @@ class App:
         def work():
             ac = Tapir(port=port, timeout=120)
             p = read.selection(ac)
-            return p, read.styles(ac), read.around(ac, p) if want else None
+            try:
+                found = sheets.masters(ac)
+            except Exception:                                 # layouts are optional: the blank master still works
+                found = [sheets.blank()]
+            try:
+                targets = ifcset.available(ac)
+            except Exception:
+                targets = [read.FURNITURE]
+            return p, read.styles(ac), read.around(ac, p) if want else None, found, targets
         want = self.v["around"].get() == "1"
 
         def done(r):
-            self.load(*r, f"Project {name}")
+            self.load(*r[:3], f"Project {name}")
+            self._set_masters(r[3])
+            self.ifc_targets = r[4]
             self.live, self.live_name = port, name
+            self._ifc_refresh()
             self._draw_ready()
         self._bg(work, done)
 
@@ -412,6 +474,8 @@ class App:
     def load(self, parts, styles, around, source, turn=None):
         self.parts, self.styles, self.source, self.around, self.live, self.back = parts, styles, source, around, None, {}
         self.model = Model(parts, turn, around)
+        self._set_masters(self._sample_masters())
+        self._ifc_refresh(True)
         self.v["doc_name"].set(_doc_name(parts))
         self.loading = True                                   # filling the lists is not a choice of the user
         for key, b in self.combos:
@@ -477,27 +541,26 @@ class App:
         self._view_rows()
         self.refresh()
 
+    def _title(self):
+        return self.v["doc_name"].get().strip() or _doc_name(self.parts)
+
+    def _btn(self, b, ok, main=False):
+        b.configure(state="normal" if ok else "disabled", bg=C["accent"] if ok and main else C["card"] if ok else C["line"],
+                    highlightbackground=C["accent"] if ok else C["line"], cursor="hand2" if ok else "arrow")
+
     def _draw_ready(self):
         ok = bool(self.model and getattr(self, "live", None))
-        self.draw_btn.configure(state="normal" if ok else "disabled", bg=C["accent"] if ok else C["line"],
-                                highlightbackground=C["accent"] if ok else C["line"], cursor="hand2" if ok else "arrow")
-        if not getattr(self, "drawing", False):
-            self.draw_note.configure(text="" if ok else "Read a selection to draw it in Archicad", fg=C["muted"])
+        lay = ok and draw.drawn_for(self.model, self.live_name, self._title())
+        self._btn(self.draw_btn, ok, True)
+        self._btn(self.layout_btn, lay)
+        if hasattr(self, "ifc_undo"):
+            self._ifc_undo_button()
+        if not getattr(self, "drawing", False) and self.draw_note.cget("text") in REASONS:
+            self.draw_note.configure(text=REASONS[1] if not ok else "" if lay else REASONS[2], fg=C["muted"])
 
-    def draw_all(self):
-        """Every view that is on goes into Archicad: its Section, Elevation or story plan, a saved view, the dimensions,
-        then the views on A4 sheets. A second run replaces what the first one made, and nothing else."""
-        if not (self.model and self.live) or getattr(self, "drawing", False):
-            return
-        port, name = self.live, self.live_name
-        todo = [(v, *self.drawn[v.name]) for v in self.views if v.on and v.name in self.drawn and not v.parent]
-        names = {k: self.v[k].get() for k in ("layer_combination", "graphic_override", "mvo", "pen_set", "units", "dim_layer", "label_layer")}
-        look = draw.look(self.text_mm(), int(self.v["pen"].get() or 1))
-        isos = tuple(c for c in CORNERS if self.iso_on[c[0]].get())
-        sheets = self.v["sheets"].get() == "1"                # read here: tkinter values only on the main thread
-        title = self.v["doc_name"].get().strip() or _doc_name(self.parts)
+    def _job(self):
+        """Start a background job that shows progress; returns the `tell` for it (safe to call from the thread)."""
         self.drawing = True
-        self.draw_note.configure(text=f"Drawing {len(todo)} views in {name}...", fg=C["muted"])
         self.progress.configure(value=1, style="FDOC.Horizontal.TProgressbar")
 
         def tell(t, p=None):
@@ -506,26 +569,330 @@ class App:
                 if p is not None:
                     self.progress.configure(value=100 * p)
             self.inbox.put((show, None, None))
+        return tell
+
+    @staticmethod
+    def _layout_text(r):
+        n = r.get("sheets", 0)
+        return f"{r.get('placed', 0)} drawings on {n} layout{'s' * (n != 1)} ({r.get('master')})" + (f", {r['left']} not placed" if r.get("left") else "")
+
+    def _others(self, m):
+        """Free areas of the other masters, for the advice when a view does not fit."""
+        out = []
+        for o in self.masters:
+            if o is not m:
+                a = self.areas.get(sheets.key(o)) or sheets.default_area(o)
+                out.append({"name": o["name"], "w": a[2] - a[0], "h": a[3] - a[1]})
+        return out
+
+    def _layout_args(self):
+        """(master, area, others) from the Layouts card, or None with the reason in the status line."""
+        m = self._master()
+        if not m or not self.area or (not m["nav"] and m["name"] != sheets.BLANK):
+            self.status.configure(text="Pick a master layout of this project first", fg=C["bad"])
+            return None
+        return m, list(self.area), self._others(m)
+
+    def create_layouts(self):
+        """Opens the window where the pages are arranged; nothing is made in Archicad until its Create button."""
+        if not (self.model and self.live) or getattr(self, "drawing", False):
+            return
+        args = self._layout_args()
+        if not args:
+            return
+        try:
+            views, saved = draw.layout_state(self.model, self.live_name, self._title())
+        except (TapirError, ValueError) as e:
+            self.status.configure(text=str(e)[:140], fg=C["bad"])
+            return
+        if not views:
+            self.status.configure(text="Nothing has been drawn for this object yet", fg=C["bad"])
+            return
+        m, area, others = args
+        items = {v["name"]: v for v in views}
+        key = sheets.key(m)
+        if saved:
+            arr, notes = pg.reconcile(saved, items, area, key)
+        else:
+            n = self.v["per_page"].get()
+            arr, left = pg.auto(items, area, key, None if n == "Auto" else int(n), self.v["separate"].get() == "1", others)
+            notes = [f"{a}: {b}" for a, b in left]
+        port, name, title, model = self.live, self.live_name, self._title(), self.model
+        names = {k: self.v[k].get() for k in ("dim_layer", "label_layer")}
+
+        def go(pages, final):
+            self.v["per_page"].set(str(final["per_page"]))
+            self.v["separate"].set("1" if final["separate"] else "0")
+            tell = self._job()
+            self.draw_note.configure(text=f"Making layouts on {m['name']} in {name}...", fg=C["muted"])
+
+            def done(r):
+                self.drawing = False
+                self.draw_problems = r["failed"]
+                self.draw_note.configure(text=self._layout_text(r) + (f", {len(r['failed'])} problems (Show notes)" if r["failed"] else ""),
+                                         fg=C["bad"] if r["failed"] else C["ok"])
+                self.progress.configure(value=100, style="FDOC.Done.Horizontal.TProgressbar")
+
+            def work():
+                try:
+                    return draw.layouts_only(Tapir(port=port, timeout=180), model, name, title, m, area, others, tell, names, pages, final)
+                finally:
+                    self.drawing = False
+            self._bg(work, done)
+        self.editor = Editor(self, items, m, area, arr, notes, others, go, self._art)
+
+    def _art(self, cv, name, pt, z, tag):
+        """The real linework of a view in memory, for the layout window. False when the view is not in memory."""
+        got = self.drawn.get(name)
+        if not got:
+            return False
+        g, d = got
+        x0, y0 = d.extent[:2]
+        P = lambda x, y: pt(x - x0, y - y0)                                                    # noqa: E731
+        self._body(g, lambda u, v: P((u - g.u0) / d.scale, (v - g.v0) / d.scale), max(1, round(.3 * z)), cv, tag)
+        for q in d.lines:
+            cv.create_line(*P(*q.a), *P(*q.b), fill=C["text"], tags=tag)
+        th, size = self.text_mm(), -round(self.text_mm() / .716 * z)
+        if size <= -4:
+            for t in d.texts:
+                left = t.kind == "label" and t.x > d.size[0]      # as _paint_view: labels beside the object start at their leader
+                cv.create_text(*P(t.x - t.w / 2 if left else t.x, t.y), text=t.text, fill=C["text"], font=(self.paper_font, size), justify="left" if left else "center",
+                               anchor="w" if left else "center", angle=90 if t.upright else 0, tags=tag)
+        return True
+
+    def draw_all(self):
+        """Every view that is on goes into Archicad: its Section, Elevation or story plan, a saved view, the dimensions,
+        then, if asked, the views on layouts. A second run replaces what the first one made, and nothing else."""
+        if not (self.model and self.live) or getattr(self, "drawing", False):
+            return
+        port, name = self.live, self.live_name
+        todo = [(v, *self.drawn[v.name]) for v in self.views if v.on and v.name in self.drawn and not v.parent]
+        names = {k: self.v[k].get() for k in ("layer_combination", "graphic_override", "mvo", "pen_set", "units", "dim_layer", "label_layer")}
+        look = draw.look(self.text_mm(), int(self.v["pen"].get() or 1))
+        isos = tuple(c for c in CORNERS if self.iso_on[c[0]].get())
+        both = self.v["dest"].get() == BOTH                                    # read here: tkinter values only on the main thread
+        if both and not self._layout_args():
+            return
+        words = self._fit_check() if both else ""
+        if words and not messagebox.askyesno("Drawings do not fit the page", words + "\n\nDraw anyway? The views are made; what does not fit stays off "
+                                             "the sheets.", icon="warning", default="no", parent=self.root):
+            return
+        choice = self.ifc_choice()
+        ifc = (choice, ifcset.needs(self.parts, choice)) if choice != ifcset.KEEP else None
+        mine = self.parts
+        title = self._title()
+        tell = self._job()
+        self.draw_note.configure(text=f"Drawing {len(todo)} views in {name}...", fg=C["muted"])
 
         def done(r):
             self.drawing = False
             bad = r["failed"] + [f"delete by hand (no API can): 3D Document {d}" for d in r.get("delete_by_hand", [])] + r.get("notes", [])
             bad = bad + [f"{w['view']}: shown {w['shown']} model {w['model']}" for w in r["wrong"]]
-            where = f" on {r['sheets']} A4 sheets" if r["sheets"] else ""
+            where = ""
+            if r.get("ifc_changed"):
+                gone = set(r["ifc_changed"])
+                for p in mine:
+                    if p["guid"] in gone:
+                        p["ifc"] = ifcset.wanted(choice)
+                self._ifc_changed()
+                self.ifc_warn.configure(text=f"{len(gone)} elements classified as {choice}.", fg=C["ok"])
             labels = f", {r['labels']} labels" if r.get("labels") else ""
             self.draw_note.configure(text=f"{r['dimensions']} dimensions{labels} in {r['views']} views{where}, "
                                      + (f"{len(bad)} problems (Show notes)" if bad else "all equal to the model"),
                                      fg=C["bad"] if bad else C["ok"])
             self.draw_problems = bad
             self.progress.configure(value=100, style="FDOC.Done.Horizontal.TProgressbar")   # green: done
+            self._draw_ready()
+            if both and r["views"]:
+                self.root.after(200, self.create_layouts)             # the window where the pages are arranged
 
         def work():
             try:
                 return draw.draw_all(Tapir(port=port, timeout=180), self.model, todo, names, look, name, tell,
-                                     sheets=sheets, title=title, isos=isos)
+                                     layouts=both, title=title, isos=isos, ifc=ifc)
             finally:
                 self.drawing = False
         self._bg(work, done)
+
+    # ---- IFC type ---------------------------------------------------------------------------------------------
+    def _ifc_refresh(self, reset=False):
+        self.ifc_box.configure(values=[*self.ifc_targets, ifcset.KEEP], state="readonly" if any("ifc" in p for p in self.parts) else "disabled")
+        if reset or self.ifc_var.get() not in [*self.ifc_targets, ifcset.KEEP]:
+            self.ifc_var.set(read.FURNITURE)                              # always Furniture on a new selection
+        self._ifc_changed()
+
+    def ifc_choice(self):
+        return self.ifc_var.get() or ifcset.KEEP
+
+    def _ifc_changed(self):
+        """Says what will happen when the views are drawn. Choosing here changes nothing in Archicad."""
+        if not any("ifc" in p for p in self.parts):
+            self.ifc_line.configure(text="IFC type not read: this sample was saved before the type was read." if self.parts else "")
+            return
+        choice, total = self.ifc_choice(), sum("ifc" in p for p in self.parts)
+        show = lambda d: ", ".join(f"{n} {t}" for t, n in sorted(d.items(), key=lambda x: -x[1])[:3]) + (" ..." if len(d) > 3 else "")   # noqa: E731
+        held = read.ifc_summary(self.parts, read.EVERYTHING)["types"]
+        if choice == ifcset.KEEP:
+            text = f"Nothing is changed. The selection holds {show(held)}."
+        else:
+            n = len(ifcset.needs(self.parts, choice))
+            text = f"{n} of {total} elements become {choice} when you draw." if n else f"All {total} elements are already {choice}."
+        self.ifc_line.configure(text=text)
+
+    def _ifc_undo_button(self):
+        n = draw.has_ifc_record(self.model, self.live_name, self._title()) if getattr(self, "live", None) and self.model else 0
+        if n:
+            self.ifc_undo.pack(anchor="w", pady=(6, 0))
+        else:
+            self.ifc_undo.pack_forget()
+
+    def undo_ifc(self):
+        if not (self.model and self.live) or getattr(self, "drawing", False):
+            return
+        port, name, title, model = self.live, self.live_name, self._title(), self.model
+        self._job()
+        self.draw_note.configure(text="Putting the old classification back...", fg=C["muted"])
+
+        def done(r):
+            self.drawing = False
+            bad = len(r["failed"])
+            self.ifc_warn.configure(text=f"{r['restored']} elements back as they were" + (f", {bad} could not be restored" if bad else ""), fg=C["bad"] if bad else C["ok"])
+            self.draw_note.configure(text="")
+            self.progress.configure(value=100, style="FDOC.Done.Horizontal.TProgressbar")
+            self._read_types()
+
+        def work():
+            try:
+                return draw.undo_ifc(Tapir(port=port, timeout=120), model, name, title)
+            finally:
+                self.drawing = False
+        self._bg(work, done)
+
+    def _read_types(self):
+        """Read the IFC type of the parts again from Archicad (after a change or an undo)."""
+        port, parts = self.live, self.parts
+
+        def work():
+            ac, out = Tapir(port=port, timeout=120), []
+            for i in range(0, len(parts), 50):
+                out += ifcset._types(ac, [p["guid"] for p in parts[i:i + 50]])
+            return out
+
+        def done(types):
+            if self.parts is parts:
+                for p, t in zip(parts, types):
+                    p["ifc"] = t
+                self._ifc_changed()
+        self._bg(work, done)
+
+    # ---- layouts ----------------------------------------------------------------------------------------------
+    @staticmethod
+    def _sample_masters():
+        try:
+            return [{**m, "nav": None, "db": None} for m in json.loads(MASTERS.read_text("utf-8"))] + [sheets.blank()]
+        except (OSError, ValueError):
+            return [sheets.blank()]
+
+    def _master(self):
+        return next((m for m in self.masters if m["name"] == self.v["master"].get()), None)
+
+    def _set_masters(self, found):
+        self.masters = found
+        names = [m["name"] for m in found]
+        self.master_box.configure(values=names)
+        if self.v["master"].get() in names:
+            self._master_changed()
+        else:
+            self.v["master"].set(names[0] if names else "")
+
+    def _master_changed(self):
+        m = self._master()
+        self.area = list(self.areas.get(sheets.key(m)) or sheets.default_area(m)) if m else None
+        self._lay_paint()
+
+    def _lay_reset(self):
+        m = self._master()
+        if m:
+            self.areas.pop(sheets.key(m), None)
+            self._remember()
+            self._master_changed()
+
+    def _fit_check(self):
+        """Warns, before anything is drawn, about views too large for the free area of the chosen master. Returns the sentence or ""."""
+        m, words = self._master(), ""
+        if m and self.area and self.model:
+            views = [{"name": v.name, "scale": d.scale, "w": d.extent[2] - d.extent[0], "h": d.extent[3] - d.extent[1]}
+                     for v in self.views if v.on and not v.parent and v.name in self.drawn for d in [self.drawn[v.name][1]]]
+            words = sheets.misfits(views, self.area, m["name"], self._others(m))[1]
+        self.fit_warn.configure(text=words)
+        self.seg["Layouts"].configure(text="Layouts (!)" if words else "Layouts")
+        return words
+
+    def _lay_paint(self):
+        self._fit_check()
+        c = self.lay_cv
+        c.delete("all")
+        m = self._master()
+        if not m:
+            self.lay_info.configure(text="No master layouts read yet")
+            return
+        W, H = max(c.winfo_width(), 50), max(c.winfo_height(), 50)
+        pw, ph = m["size"]
+        k = min((W - 20) / pw, (H - 20) / ph)
+        ox, oy = (W - pw * k) / 2, (H - ph * k) / 2
+        self.lay_map = (ox, oy, k, pw, ph)
+        X, Y = (lambda x: ox + x * k), (lambda y: oy + (ph - y) * k)                           # noqa: E731
+        c.create_rectangle(X(0), Y(ph), X(pw), Y(0), fill=C["paper"], outline=C["faint"])
+        for b in m["boxes"]:
+            if b[4] != "Hotspot" and b[:4] != list(m["frame"] or ()):
+                c.create_rectangle(X(b[0]), Y(b[3]), X(b[2]), Y(b[1]), fill="#E4E4E0", outline="#9A9A94")
+        if m.get("frame"):
+            f = m["frame"]
+            c.create_rectangle(X(f[0]), Y(f[3]), X(f[2]), Y(f[1]), outline=C["muted"], dash=(3, 2))
+        if self.area:
+            a = self.area
+            c.create_rectangle(X(a[0]), Y(a[3]), X(a[2]), Y(a[1]), fill=C["accent"], stipple="gray12", outline=C["accent"], width=2)
+            for x, y in ((a[0], (a[1] + a[3]) / 2), (a[2], (a[1] + a[3]) / 2), ((a[0] + a[2]) / 2, a[1]), ((a[0] + a[2]) / 2, a[3])):
+                c.create_rectangle(X(x) - 3, Y(y) - 3, X(x) + 3, Y(y) + 3, fill=C["accent"], outline=C["card"])
+            mine = sheets.key(m) in self.areas
+            self.lay_info.configure(text=f"{m['name']}: {pw:g} x {ph:g} mm. Free area {a[2] - a[0]:.0f} x {a[3] - a[1]:.0f} mm"
+                                         + (", adjusted" if mine else ""))
+
+    def _lay_edge(self, e):
+        """Which edge of the free area is under the pointer: 0 left, 1 bottom, 2 right, 3 top, or None."""
+        if not (self.area and getattr(self, "lay_map", None)):
+            return None
+        ox, oy, k, pw, ph = self.lay_map
+        a, x, y = self.area, (e.x - ox) / k, ph - (e.y - oy) / k
+        r = 7 / k
+        near = [(abs(x - a[0]), 0, a[1] - r <= y <= a[3] + r), (abs(y - a[1]), 1, a[0] - r <= x <= a[2] + r),
+                (abs(x - a[2]), 2, a[1] - r <= y <= a[3] + r), (abs(y - a[3]), 3, a[0] - r <= x <= a[2] + r)]
+        hit = [(d, i) for d, i, inside in near if d <= r and inside]
+        return min(hit)[1] if hit else None
+
+    def _lay_hover(self, e):
+        i = self._lay_edge(e)
+        self.lay_cv.configure(cursor="arrow" if i is None else "sb_h_double_arrow" if i in (0, 2) else "sb_v_double_arrow")
+
+    def _lay_press(self, e):
+        self.lay_grab = self._lay_edge(e)
+
+    def _lay_move(self, e):
+        i = getattr(self, "lay_grab", None)
+        if i is None:
+            return
+        ox, oy, k, pw, ph = self.lay_map
+        v, a = ((e.x - ox) / k if i in (0, 2) else ph - (e.y - oy) / k), self.area
+        lo, hi = ((0, a[2] - 20), (a[0] + 20, pw), (0, a[3] - 20), (a[1] + 20, ph))[{0: 0, 2: 1, 1: 2, 3: 3}[i]]
+        a[i] = round(min(max(v, lo), hi), 1)
+        self._lay_paint()
+
+    def _lay_drop(self, _):
+        if getattr(self, "lay_grab", None) is not None:
+            self.lay_grab = None
+            self.areas[sheets.key(self._master())] = list(self.area)
+            self._remember()
+            self._lay_paint()
 
     def _unit_cuts(self, most=2):
         """Units beside each other each get a section: shelves and drawers only show when the cut goes through them."""
@@ -766,6 +1133,7 @@ class App:
                 v.note.configure(text=self._cut_note(v) if not v.on or v.name in self.drawn else "misses the piece")
         bad = sum(len(d.clashes) for _, d in self.drawn.values())
         out = sum(len(d.left_out) for _, d in self.drawn.values())
+        self._fit_check()
         self.result.configure(fg=C["bad"] if bad else C["ok"], text=f"{bad} overlaps in {len(self.drawn)} views" +
                               (f"    {out} notes" if out else ""))
         if self.v["around"].get() == "1" and self.around is not None and not any(self.back.get(g.view.key) for g, _ in self.drawn.values()):
@@ -830,7 +1198,7 @@ class App:
         self.cv.delete("all")
         if not self.model:
             self.cv.create_text(self.cv.winfo_width() / 2, self.cv.winfo_height() / 2, fill=C["muted"], font=self.f["b"], justify="center",
-                                text="Select a piece of furniture in Archicad and click Read selection,\nor open a sample.")
+                                text="Select a piece of furniture in Archicad\nand click Read selection, or open a sample.")
         elif self.tab in self.drawn:
             self._paint_view(*self.drawn[self.tab])
         elif self.tab in dict(CORNERS):
@@ -838,14 +1206,15 @@ class App:
         else:
             self._paint_top()
 
-    def _body(self, g, pt, heavy):
+    def _body(self, g, pt, heavy, cv=None, tag=()):
+        cv = cv or self.cv
         for i, lp, cut in g.fills:
             c = tone(self.model.parts[i]["material"])
-            self.cv.create_polygon([x for p in lp for x in pt(*p)], fill=CUT[c] if cut else c, outline="")
+            cv.create_polygon([x for p in lp for x in pt(*p)], fill=CUT[c] if cut else c, outline="", tags=tag)
         for a, b in g.lines:
-            self.cv.create_line(*pt(*a), *pt(*b), fill="#6A6A64", width=1)
+            cv.create_line(*pt(*a), *pt(*b), fill="#6A6A64", width=1, tags=tag)
         for a, b in g.cut_lines:
-            self.cv.create_line(*pt(*a), *pt(*b), fill="#000000", width=heavy, capstyle="projecting")
+            cv.create_line(*pt(*a), *pt(*b), fill="#000000", width=heavy, capstyle="projecting", tags=tag)
 
     def _paint_view(self, g, d):
         x0, y0, x1, y1 = d.extent

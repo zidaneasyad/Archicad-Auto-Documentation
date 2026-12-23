@@ -9,12 +9,13 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ORDER = ("tapir", "frame", "arrange", "read", "draw", "iso", "ui")           # each one only needs those before it
+ORDER = ("tapir", "frame", "arrange", "read", "ifcset", "sheets", "pages", "draw", "iso", "editor", "ui")           # each one only needs those before it
 
 HEAD = '''"""Furniture Auto Documentation (FDOC) - one-file version for the Tapir palette.
 
 Select furniture in Archicad and start this script: it shows elevations, sections, a plan and details of the selection with
-dimensions, radii, angles and labels arranged so that nothing overlaps. It only reads from Archicad. Standard library only.
+dimensions, radii, angles and labels arranged so that nothing overlaps. Draw in Archicad
+adds the views, and Create layouts puts them on sheets of a chosen master layout. Standard library only.
 
 Run it from the Tapir palette, or:  python FDOC_Tapir.py [--port 19723]
 Settings and label texts are kept in  Documents/FDOC  in your home folder.

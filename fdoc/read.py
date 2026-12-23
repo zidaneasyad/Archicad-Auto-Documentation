@@ -25,6 +25,56 @@ def _find(d, key):
     return None
 
 
+def _ifc(ac: Tapir, some: list[dict]) -> list[str]:
+    """IFC type of each element, "" for none or when the command is not there. Read only: never changes the IFC data."""
+    try:
+        got = ac.call("GetIFCTypeOfElements", {"elements": some})["elementIFCTypes"]
+        return [g.get("ifcType", "") for g in got] if len(got) == len(some) else [""] * len(some)
+    except (TapirError, KeyError, TypeError):
+        return [""] * len(some)
+
+
+FURNITURE, EVERYTHING, NONE = "Furniture", "All types", "(none)"
+
+
+def ifc_matches(choice: str, ifc) -> bool | None:
+    """Does an element of IFC type `ifc` belong to `choice` (FURNITURE, EVERYTHING or one type)? None = type unknown (older
+    sample, or nothing read). Pure, so a room filter can use it too."""
+    if ifc is None:
+        return None
+    if choice == EVERYTHING:
+        return True
+    if choice == NONE:
+        return ifc == ""
+    if choice == FURNITURE:
+        return ifc.startswith(("IfcFurnishing", "IfcFurniture", "IfcSystemFurniture"))
+    return ifc == choice
+
+
+def ifc_summary(parts: list[dict], choice: str) -> dict:
+    """{types: {type: n} of what the parts hold ("" = no IFC type, listed as NONE), match: n, other: {type: n}, unknown: n}.
+    Nothing here removes a part."""
+    types, other, match, unknown = {}, {}, 0, 0
+    for p in parts:
+        t = p.get("ifc")
+        if t is None:
+            unknown += 1
+            continue
+        types[t or NONE] = types.get(t or NONE, 0) + 1
+        if ifc_matches(choice, t):
+            match += 1
+        else:
+            other[t or NONE] = other.get(t or NONE, 0) + 1
+    return {"types": types, "match": match, "other": other, "unknown": unknown}
+
+
+def ifc_choices(parts: list[dict]) -> list[tuple[str, int]]:
+    """[(choice, how many parts)]: Furniture first, then All types, then every other type found, most first."""
+    t = ifc_summary(parts, EVERYTHING)["types"]
+    rest = sorted(((k, n) for k, n in t.items() if not ifc_matches(FURNITURE, "" if k == NONE else k)), key=lambda x: (-x[1], x[0]))
+    return [(FURNITURE, sum(n for k, n in t.items() if ifc_matches(FURNITURE, "" if k == NONE else k))), (EVERYTHING, sum(t.values())), *rest]
+
+
 def parts(ac: Tapir, ids: list[dict]) -> list[dict]:
     """[{guid, id, type, material, faces}]; a face is a list of loops (outline first, then holes) of mm points."""
     names = {a["attributeId"]["guid"]: a["name"]
@@ -32,7 +82,7 @@ def parts(ac: Tapir, ids: list[dict]) -> list[dict]:
     out, made_of = [], {}                                     # profile -> parts whose material is inside that profile
     for i in range(0, len(ids), BATCH):
         some = [{"elementId": e["elementId"]} for e in ids[i:i + BATCH]]
-        for e, d, g in zip(some, ac.details(some), ac.geometry(some)):
+        for e, d, g, t in zip(some, ac.details(some), ac.geometry(some), _ifc(ac, some)):
             faces = []
             for b in g.get("bodies", []):
                 v = [(p["x"] * 1000, p["y"] * 1000, p["z"] * 1000) for p in b["vertices"]]
@@ -45,7 +95,7 @@ def parts(ac: Tapir, ids: list[dict]) -> list[dict]:
                 if prof:
                     made_of.setdefault(prof["guid"], []).append(len(out))
                 out.append({"guid": e["elementId"]["guid"], "id": d.get("id", ""), "type": d.get("type", ""), "layer": d.get("layerIndex"), "floor": d.get("floorIndex"),
-                            "material": names.get(m.get("guid"), ""), "faces": faces})
+                            "material": names.get(m.get("guid"), ""), "ifc": t, "faces": faces})
     if made_of:
         got = ac.call("GetProfiles", {"attributeIds": [{"attributeId": {"guid": g}} for g in made_of]})["profiles"]
         for who, p in zip(made_of.values(), got):             # several materials in one profile: name them all

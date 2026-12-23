@@ -38,3 +38,20 @@ command catalog, not tried here.
 | Plans per story? | `ChangeWindow` FloorPlan + `storyIndex`; dimensions land on that story; the saved view comes from the story's `StoryItem` (prefix `0.`, `1.`, ...) |
 | Open a saved view? | Official MCP `switch_to_navigator_item`, path `test/FDOC - Furniture/FDOC-MB-2 Minibar Section 2` |
 
+
+## Layouts (Tapir 3.1.0, read live 2026-12-23; `fdoc/sheets.py`)
+| Step | Command | Note |
+|---|---|---|
+| Masters | `GetDatabases {types:["MasterLayout"]}`, `GetLayoutSettings {layoutDatabaseIds:[{databaseId}]}` | Size and margins in mm. Navigator ids of masters: `GetNavigatorItemTree` LayoutBook, type `MasterLayoutItem` (GAPS 24) |
+| What the master holds | `GetAllElements {databases:[{databaseId}]}`, `Get2DBoundingBoxes`, `GetDetailsOfElements` | Metres, origin lower left of the paper. Free area = largest empty rectangle in the frame PolyLine, Hotspots ignored |
+| Make a layout | `CreateLayout {layoutsData:[{layoutName, masterNavigatorItemId, position:"last"}]}` | The master keeps its size. `FDOC A4 blank` is made by `masterLayoutName` + `paperWidth/Height` in mm |
+| Place a view | `CreateDrawings` with the saved view, `position` = where the view's model origin sits on the sheet, `clipPolygon` = window on the sheet (metres) | The manifest keeps `saved_view`, `scale`, `window`, `floor_v` per view, so layouts can be made without drawing |
+| Remove | `DeleteElements` (own Drawings, from the manifest), then `DeleteNavigatorItems` (own layouts, one item per name, GAPS 25) | Never a layout or drawing that the manifest does not list |
+| IFC type | `GetIFCTypeOfElements` | Read only; FDOC never sets it |
+
+## IFC type and the page window (2026-12-23)
+| Step | Command | Note |
+|---|---|---|
+| Read the type | `GetIFCTypeOfElements` | Per part, `ifc` in the sample/part dict |
+| Change the type | `GetClassificationsOfElements`, `SetClassificationsOfElements` (item by id text from `API.GetAllClassificationsInSystem`) | Only on Draw; old item kept per element in manifest `ifc.old`; type read back, old item restored where it did not follow; undo button. GAPS 28 |
+| Pages | no command: `fdoc/pages.py` (pure) + `fdoc/editor.py` (window) | Arrangement saved in manifest `arrangement`; `make_layouts(pages=...)` takes it, empty pages become empty sheets |

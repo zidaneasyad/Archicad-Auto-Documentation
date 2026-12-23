@@ -1,5 +1,5 @@
 """Draws the arranged views into Archicad: real Sections, Elevations and story plans, a saved view with every setting
-named for each, real Dimension elements, and the views on A4 sheets without a title block.
+named for each, real Dimension elements, and, on request, the layouts (fdoc/sheets.py).
 
 Archicad's section and elevation windows measure across along the marker line (a project point projected on the line's
 direction, start to end) and up from project zero; the marker looks to the left of start to end. The engine measures
@@ -14,11 +14,12 @@ import math
 import time
 from pathlib import Path
 
+from . import ifcset
+from . import sheets as sh
+from .sheets import tree as _tree
 from .tapir import Tapir, TapirError
 
 FOLDER = "FDOC"
-SHEET = (297.0, 210.0)                                        # A4 landscape, mm
-MARGIN, GAP, TITLE = 6.0, 6.0, 0.0                          # paper mm; the views carry no drawing title
 MARKERS = "FDOC - Markers"
 OWN_LC = "FDOC - Object"                       # one per project: every documented object's layers and FDOC's
 OWN_GO = "FDOC - As Modelled"                  # one per project: no rules, the model as it is
@@ -32,18 +33,6 @@ def look(text_mm=2.0, pen=1) -> dict:
 
 def _attr(ac: Tapir, kind: str) -> dict[str, dict]:
     return {a["name"]: a for a in ac.call("GetAttributesByType", {"attributeType": kind})["attributes"]}
-
-
-def _tree(ac: Tapir, kind: str) -> list[dict]:
-    out = []
-
-    def walk(n):
-        n = n.get("navigatorItem", n)
-        out.append(n)
-        for c in n.get("children") or []:
-            walk(c)
-    walk(ac.api("GetNavigatorItemTree", {"navigatorTreeId": {"type": kind}})["navigatorTree"]["rootItem"])
-    return out
 
 
 class Frame:
@@ -118,6 +107,15 @@ def _shown(ac, name) -> set:
     got = ac.call("GetLayerCombinations", {"attributes": [{"attributeId": lc["attributeId"]}]})["layerCombinations"][0]
     got = got.get("layerCombination", got)
     return {layers.get(x["attributeId"]["guid"]) for x in got.get("layers", []) if not x.get("isHidden")} - {None}
+
+
+def _use(ac, own):
+    """Make `own` the current layer combination as it is now. Archicad does not refresh one that was changed while it is current
+    (GAPS 30), so another one is made current in between."""
+    other = next((a for a in _attr(ac, "LayerCombination").values() if a["attributeId"] != own["attributeId"]), None)
+    for a in (other, own):
+        if a:
+            ac.call("ActivateLayerCombination", {"attributeId": a["attributeId"]})
 
 
 def _own_layers(ac, model, names, extra=(), keep=()) -> dict[str, dict]:
@@ -349,72 +347,6 @@ def _window(fr, shown, drawing):
     return min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])
 
 
-def _sheets(ac, placed, project, manifest, report):
-    """Shelf packing on A4 landscape: rows from the top left; a new sheet when the next view does not fit."""
-    W, H = SHEET
-    pages, x, y, row = [[]], MARGIN, H - MARGIN, 0.0
-    for p in placed:
-        w, h = p["paper"]
-        if w > W - 2 * MARGIN or h + TITLE > H - 2 * MARGIN:
-            report["failed"].append(f"{p['name']}: {w:.0f} x {h:.0f} mm does not fit on A4 at 1:{p['scale']}")
-            continue
-        if x + w > W - MARGIN:
-            x, y, row = MARGIN, y - row - GAP, 0.0
-        if y - h - TITLE < MARGIN:
-            pages.append([])
-            x, y, row = MARGIN, H - MARGIN, 0.0
-        pages[-1].append((p, x, y - h))
-        x, row = x + w + GAP, max(row, h + TITLE)
-    pages = [q for q in pages if q]
-    manifest["placed"] = [{"name": p["name"], "paper": [round(c, 1) for c in p["paper"]], "page": k + 1, "at": [round(x), round(y)]}
-                          for k, page in enumerate(pages) for p, x, y in page]
-    have = {d["databaseId"]["guid"] for d in ac.call("GetDatabases", {"types": ["Layout"]})["databases"]}
-    old = [g for g in manifest.get("layouts", []) if g in have]
-    master = "FDOC A4 blank"
-    for k, page in enumerate(pages):
-        if k < len(old):
-            db = {"guid": old[k]}
-        else:
-            res = ac.call("CreateLayout", {"layoutsData": [{"layoutName": f"{project} FDOC {k + 1}", "masterLayoutName": master,
-                                                            "paperWidth": W, "paperHeight": H, "position": "last",       # paper in mm
-                                                            "layoutParameters": {"horizontalSize": W, "verticalSize": H,
-                                                                                 "leftMargin": 0, "topMargin": 0, "rightMargin": 0, "bottomMargin": 0}}]})
-            got = res["databases"][0]
-            if "databaseId" not in got:
-                raise TapirError(f"layout not made: {json.dumps(res)[:300]}")
-            db = got["databaseId"]
-            manifest.setdefault("layouts", []).append(db["guid"])
-        data = []
-        for p, lx, ly in page:
-            mx0, my0, mx1, my1 = p["window"]
-            s, L = p["scale"], (lx / 1000, ly / 1000)
-            cw, ch = (mx1 - mx0) / s, (my1 - my0) / s
-            pos = (L[0] - mx0 / s, L[1] - my0 / s)            # where the view's model origin sits on the sheet
-            data.append({"navigatorItemId": p["saved"], "layoutDatabaseId": db, "name": p["name"],
-                         "position": {"x": pos[0], "y": pos[1]},        # Archicad keeps it as sent (BANCEUY, AC30)
-                         "clipPolygon": [{"x": L[0], "y": L[1]}, {"x": L[0] + cw, "y": L[1]},
-                                         {"x": L[0] + cw, "y": L[1] + ch}, {"x": L[0], "y": L[1] + ch}]})
-        made = ac.call("CreateDrawings", {"drawingsData": data})["elements"]
-        for i, r in enumerate(made):
-            if "elementId" in r:
-                manifest["drawings"].append(r["elementId"]["guid"])
-            else:
-                report["failed"].append(f"drawing {page[i][0]['name']}: {str(r.get('error'))[:160]}")
-    if manifest["drawings"]:                                  # black and white on the sheet
-        ac.call("SetDetailsOfElements", {"elementsWithDetails": [{"elementId": {"guid": g}, "details": {
-            "typeSpecificDetails": {"colorMode": "BlackAndWhite", "titleLibraryPartIndex": 0}}} for g in manifest["drawings"]]})
-    report["sheets"] = len(pages)
-    spare = manifest.get("layouts", [])[len(pages):]
-    if spare:                                                 # sheets a longer run made and this one does not need
-        names = [s.get("layoutName", "") for s in ac.call("GetLayoutSettings", {"layoutDatabaseIds": [
-            {"databaseId": {"guid": g}} for g in spare]})["layoutSettings"]]
-        items = [n for n in _tree(ac, "LayoutBook") if n.get("type") == "LayoutItem"
-                 and any(x and (x == n.get("name") or x.endswith(" " + str(n.get("name")))) for x in names)]
-        if items:
-            ac.call("DeleteNavigatorItems", {"navigatorItemIds": [{"navigatorItemId": n["navigatorItemId"]} for n in items]})
-        manifest["layouts"] = manifest["layouts"][:len(pages)]
-
-
 def _manifest_path(project: str, model, title="") -> Path:
     key = hashlib.sha1((title + "|" + "".join(sorted(p["guid"] for p in model.parts))).encode()).hexdigest()[:10]
     return MANIFESTS / f"{project}-{key}.json"
@@ -435,6 +367,92 @@ def _same_object(project: str, model, title="") -> list[Path]:
         if was and len(was & now) >= .5 * min(len(was), len(now)):
             out.append(f)
     return out
+
+
+def layout_label(title, project):
+    return title if title.upper().startswith("FDOC") else f"FDOC {title}" if title else f"{project} FDOC"
+
+
+def layouts_only(ac: Tapir, model, project: str, title: str, master: dict, area, others=(), tell=lambda t, p=None: None,
+                 names: dict | None = None, pages=None, arrangement=None) -> dict:
+    """Make layouts of the views already in the View Map, without drawing again, on `pages` (the user's arrangement from the
+    window; None = automatic by kind). `arrangement` is saved in the manifest. Uses the record of the last draw.
+    `names`: the dimension and label layer names, as for draw_all. Archicad cannot delete an element on a hidden layer
+    (GAPS 18), so for a moment FDOC's layer combination also shows the layers of its own old Drawings."""
+    title = title.strip()
+    path = _manifest_path(project, model, title)
+    if not path.exists():
+        found = _same_object(project, model, title)
+        if not found:
+            raise TapirError("Nothing has been drawn for this object yet")
+        path = max(found, key=lambda f: f.stat().st_mtime)
+    manifest = json.loads(path.read_text("utf-8"))
+    report = {"failed": [], "sheets": 0, "placed": 0, "manifest": str(path)}
+    names = {"dim_layer": "FDOC - Dimensions", "label_layer": "FDOC - Labels", **(names or {}), "working_lc": OWN_LC}
+    keep = _shown(ac, OWN_LC)
+    was = ac.call("GetCurrentLayerCombination", {}).get("layerCombinationId")
+    own = None
+    gone = [{"elementId": {"guid": g}} for g in manifest.get("drawings", [])]
+    if gone:
+        hid = {d.get("layerIndex") for d in ac.details(gone) if "error" not in d}
+        _own_layers(ac, model, names, hid - {None}, keep)
+        own = _attr(ac, "LayerCombination").get(OWN_LC)
+        if own:
+            _use(ac, own)
+    try:
+        sh.make_layouts(ac, manifest, master, area, layout_label(title, project), report, tell, others, pages,
+                        lambda: path.write_text(json.dumps(manifest, indent=1), "utf-8"))
+        if arrangement:
+            manifest["arrangement"] = arrangement
+    finally:
+        path.write_text(json.dumps(manifest, indent=1), "utf-8")
+        if own:
+            _own_layers(ac, model, names, keep=keep)
+            _use(ac, own)
+        if was:
+            ac.call("ActivateLayerCombination", {"attributeId": was})
+    return report
+
+
+def _record(model, project, title) -> tuple[Path, dict]:
+    title = title.strip()
+    path = _manifest_path(project, model, title)
+    if not path.exists():
+        found = _same_object(project, model, title)
+        if not found:
+            raise TapirError("Nothing has been drawn for this object yet")
+        path = max(found, key=lambda f: f.stat().st_mtime)
+    return path, json.loads(path.read_text("utf-8"))
+
+
+def layout_state(model, project: str, title: str):
+    """(views, saved arrangement or None) for the layout window, from the record of the last draw. Raises sheets.OLDER's
+    message for a record made before scale and window were kept."""
+    _, m = _record(model, project, title)
+    return sh.views_of(m), m.get("arrangement")
+
+
+def undo_ifc(ac: Tapir, model, project: str, title: str) -> dict:
+    """Put back the classifications FDOC changed for this set. Returns {"restored": n, "failed": {guid: reason}}."""
+    path, m = _record(model, project, title)
+    rec = m.get("ifc") or {}
+    n = len(rec.get("old", {}))
+    bad = ifcset.undo(ac, rec) if n else {}
+    m["ifc"] = {**rec, "old": {g: rec["old"][g] for g in bad}}
+    path.write_text(json.dumps(m, indent=1), "utf-8")
+    return {"restored": n - len(bad), "failed": bad}
+
+
+def has_ifc_record(model, project: str, title: str) -> int:
+    try:
+        return len(_record(model, project, title)[1].get("ifc", {}).get("old", {}))
+    except (TapirError, OSError, ValueError):
+        return 0
+
+
+def drawn_for(model, project: str, title: str) -> bool:
+    """Is there a record of a draw of this object under this title? (Layouts can be made from it.)"""
+    return bool(_same_object(project, model, title.strip())) or _manifest_path(project, model, title.strip()).exists()
 
 
 def _isos(ac, model, todo, isos, title, letters, st, names, manifest, report, save, tell):
@@ -462,6 +480,7 @@ def _isos(ac, model, todo, isos, title, letters, st, names, manifest, report, sa
         save()
         ac.call("ChangeWindow", {"databaseId": doc["databaseId"]})
         win = iso.annotate(ac, model, iso.Projection(model, doc["matrix"]), st, labels, scale, rec, report, name)
+        rec.update(name=name, scale=scale, window=[round(c, 4) for c in win])
         pad = .1 * max(win[2] - win[0], win[3] - win[1])
         zoom = {"xMin": win[0] - pad, "yMin": win[1] - pad, "xMax": win[2] + pad, "yMax": win[3] + pad}
         _saved_view(ac, lambda n: n.get("navigatorItemId", {}).get("guid") == doc["navigatorItemId"]["guid"],
@@ -470,9 +489,11 @@ def _isos(ac, model, todo, isos, title, letters, st, names, manifest, report, sa
         report["views"] += 1
 
 
-def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=lambda t, p=None: None, sheets=False,
-             title: str = "", isos=()) -> dict:
-    """todo: [(view, shown, drawing)]. The views and their saved views always; A4 sheets only with `sheets`.
+def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=lambda t, p=None: None, layouts=False,
+             title: str = "", isos=(), ifc=None) -> dict:
+    """todo: [(view, shown, drawing)]. The views and their saved views; the caller opens the layout window after it when
+    `layouts` is true (only used to say so in the report). `ifc` = (choice, guids): first classify those elements as
+    `choice` (fdoc/ifcset.py), the old classification goes into the manifest under "ifc" so it can be undone.
     `title` names the set: its View Map folder, its marker IDs and its layer combination. A new title makes a new set
     and leaves the older ones alone; the same title on the same object replaces its own set.
     `isos`: [(name, azimuth from the object's front)], isometric 3D Documents made with Dialog Surfer (fdoc/iso.py).
@@ -487,15 +508,33 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
     manifest = {"project": project, "title": title, "views": {}, "drawings": [], "layouts": []}
     for f in earlier:                                         # all of them: one run must not leave another's views behind
         m = json.loads(f.read_text("utf-8"))
-        for k in ("drawings", "layouts", "leftover", "documents3d"):
+        for k in ("drawings", "layouts", "old_layouts", "leftover", "documents3d"):
             manifest.setdefault(k, []).extend(m.get(k, []))
+        for k in ("layout_master", "arrangement"):
+            if m.get(k):
+                manifest[k] = m[k]
+        if m.get("ifc"):                                      # the oldest record of each element wins: that is what it was before FDOC
+            now = manifest.setdefault("ifc", {"choice": m["ifc"].get("choice"), "system": m["ifc"].get("system"), "old": {}})
+            now["old"] = {**m["ifc"].get("old", {}), **now["old"]}
         for n, v in m.get("views", {}).items():
             manifest["views"][f"{f.stem}/{n}"] = v
     manifest["object"] = [p["guid"] for p in model.parts]
+    had_sheets = bool(manifest["drawings"])
     report = {"views": 0, "dimensions": 0, "failed": [], "wrong": [], "sheets": 0, "manifest": str(path)}
     # Archicad treats an element on a hidden layer as locked: it can neither delete it nor move it to another layer.
     # So a run works in FDOC's own layer combination, places markers straight on FDOC's marker layer, and puts back
     # the user's layer combination and tool defaults at the end.
+    if ifc and ifc[1]:
+        tell("Setting the IFC type...", .01)
+        got = ifcset.convert(ac, ifc[1], ifc[0])
+        rec = manifest.setdefault("ifc", {"choice": ifc[0], "system": got["system"], "old": {}})
+        rec.update(choice=ifc[0], system=got["system"] or rec.get("system"))
+        rec["old"] = {**got["old"], **rec["old"]}
+        report["ifc_changed"] = got["changed"]
+        for why in dict.fromkeys(got["failed"].values()):
+            n = sum(1 for w in got["failed"].values() if w == why)
+            report["failed"].append(f"IFC type: {n} element{'s' * (n != 1)} not changed: {why}")
+        path.write_text(json.dumps(manifest, indent=1), "utf-8")
     layers = _own_layers(ac, model, names, keep=keep)
     if names["dim_layer"] not in layers:
         raise TapirError(f"the layer {names['dim_layer']!r} is not in this project")
@@ -504,7 +543,7 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
     was_lc = ac.call("GetCurrentLayerCombination", {}).get("layerCombinationId")
     own = _attr(ac, "LayerCombination").get(names["working_lc"])
     if own:
-        ac.call("ActivateLayerCombination", {"attributeId": own["attributeId"]})
+        _use(ac, own)
     kinds = ["CutPlane", "Elevation", "Label"]
     was_def = [d for d in ac.call("GetLayerOfElementDefaults", {"elementTypes": kinds})["layersOfElementDefaults"] if "layerId" in d]
     own_def = {"CutPlane": MARKERS, "Elevation": MARKERS, "Label": names["label_layer"]}
@@ -528,7 +567,7 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
                     "elements": [{"elementId": {"guid": g}} for g in gone]})["detailsOfElements"])] if "error" not in d}
         hid = {x.get("layerIndex") for x in ac.call("GetDetailsOfElements", {"elements": [{"elementId": {"guid": g}} for g in have]})["detailsOfElements"]}
         _own_layers(ac, model, names, hid, keep)                    # for a moment also the layers of what goes
-        ac.call("ActivateLayerCombination", {"attributeId": own["attributeId"]})
+        _use(ac, own)
         # a kind at a time, the content of a view before its marker: one call that mixed markers with the radial
         # dimensions and arcs inside their views failed whole (test.pln, 2026-12-21)
         dims, done = ("Dimension", "RadialDimension", "AngleDimension", "LevelDimension", "Label"), ("Drawing", "Dimension", "RadialDimension", "Label",
@@ -537,6 +576,7 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
             some = [g for g, t in have.items() if (t in kinds if kinds else t not in done)]
             if some:
                 ids = [{"elementId": {"guid": g}} for g in some]
+                _use(ac, own)                                 # deleting Drawings switches back to the user's combination (GAPS 30)
                 ac.call("UnlockElements", {"elements": ids})          # Archicad locks new markers
                 res = ac.call("DeleteElements", {"elements": ids}).get("executionResults", [])
                 stuck = [(g, r) for g, r in zip(some, res) if not r.get("success")]
@@ -544,7 +584,7 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
                 report["failed"] += [f"not removed from the last run: {g[:8]}: {r.get('error', {}).get('message', '')[:120]}" for g, r in stuck]
                 time.sleep(1)
         _own_layers(ac, model, names, keep=keep)
-        ac.call("ActivateLayerCombination", {"attributeId": own["attributeId"]})
+        _use(ac, own)
     left = {n["navigatorItemId"]["guid"] for n in _tree(ac, "ViewMap")}
     plans = [{"navigatorItemId": {"guid": v["saved_view"]}} for v in manifest.get("views", {}).values()
              if v.get("saved_view") in left]
@@ -561,7 +601,8 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
         if f != path:
             f.unlink()
     look_ = {**st, "layerIndex": layers[names["dim_layer"]]["index"]}
-    letters = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"                         # A..Z, AA..ZZ: old 3D Documents cannot be deleted and keep their IDs
+    letters = iter([*abc, *(x + y for x in abc for y in abc)])
     clear = 150.0                                             # section and elevation lines reach past the plan's annotation
     busy, near = [], 0.0
     for view, shown, drawing in todo:
@@ -572,7 +613,6 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
             pf = Frame(model, view, shown)                    # where the plan's own texts are, in metres
             busy = [pf.to(shown.u0 + t.x * drawing.scale, shown.v0 + t.y * drawing.scale) for t in drawing.texts]
             near = 12 * drawing.scale / 1000
-    placed = []
     try:
         for i, (view, shown, drawing) in enumerate(todo):
             tell(f"Drawing {view.name} ({i + 1} of {len(todo)})...", .05 + .9 * i / max(len(todo), 1))
@@ -606,13 +646,13 @@ def draw_all(ac: Tapir, model, todo, names: dict, st: dict, project: str, tell=l
                 _labels(ac, fr, shown, drawing, st, model, rec, report, view.name)
             save()
             report["views"] += 1
-            placed.append({"name": view.name, "saved": saved, "scale": drawing.scale, "window": win,
-                           "paper": ((win[2] - win[0]) * 1000 / drawing.scale, (win[3] - win[1]) * 1000 / drawing.scale)})
+            rec.update(name=view.name, scale=drawing.scale, window=[round(c, 4) for c in win],
+                       floor_v=None if view.kind == "plan" else round(shown.v0 / 1000, 4))     # what layouts need, to be made later
         if isos:
             _isos(ac, model, todo, isos, title, letters, look_, names, manifest, report, save, tell)
-        if sheets:
-            tell("Putting the views on A4 sheets...", .95)
-            _sheets(ac, placed, project, manifest, report)
+        save()
+        if had_sheets and not layouts:                        # a redraw replaces the views, and their Drawings go with them
+            report["failed"].append("the layouts made earlier are empty now: click Create layouts to fill them again")
     finally:
         save()
         put_back()
